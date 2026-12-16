@@ -1,5 +1,7 @@
 # Isocline
 
+[![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/isocline/blob/main/paper/ISOCLINE.pdf)
+
 **Donor-aware continuous single-cell and bulk RNA-seq differential expression with zero tuning knobs.**
 
 Single-cell differential expression typically breaks in two opposite directions: cell-level tests (`Wilcoxon`, `t-test`, `MAST`) treat cells from the same donor as independent observations and produce 20–82% false-positive rates on real donor-shuffled nulls, whereas discrete cluster pseudobulk (`DESeq2`, `edgeR`, `limma-voom`) destroys continuous developmental or activation gradients, misses rare sub-populations, and leaks donor-level cell-composition shifts into gene-level false discoveries.
