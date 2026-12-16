@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "isocline"
+version = "0.1.0"
+description = "Zero-tuning donor-aware continuous single-cell and bulk differential expression"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    {name = "Alexander Tarashansky", email = "atarashansky@openevidence.com"}
+]
+requires-python = ">=3.10"
+keywords = [
+    "single-cell",
+    "differential-expression",
+    "rna-seq",
+    "pseudobulk",
+    "empirical-bayes",
+    "bioinformatics",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.11",
+    "pandas>=2.0",
+    "patsy>=0.5",
+    "statsmodels>=0.14",
+    "anndata>=0.10",
+]
+
+[project.optional-dependencies]
+gpu = ["torch>=2.1"]
+dev = ["pytest>=7.4"]
+
+[project.urls]
+Homepage = "https://github.com/openevidence/isocline"
+Repository = "https://github.com/openevidence/isocline"
+Issues = "https://github.com/openevidence/isocline/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+isocline = ["_core_cpp.cpp"]
