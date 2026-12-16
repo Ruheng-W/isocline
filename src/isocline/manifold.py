@@ -59,7 +59,6 @@ def build_pure_graph_manifold(Z: np.ndarray, donor_idx: np.ndarray, D: int, X: n
             "strata": np.zeros(N, dtype=np.int64),
             "K_strata": 1,
             "lm_arr": np.array([0], dtype=np.int64),
-            "Z_sub": np.zeros((N, 0), dtype=np.float64),
             "K_coarse_full": None,
             "n_comp": 1,
             "comp_labels": np.zeros(N, dtype=np.int64),
@@ -78,7 +77,6 @@ def build_pure_graph_manifold(Z: np.ndarray, donor_idx: np.ndarray, D: int, X: n
             "strata": np.zeros(N, dtype=np.int64),
             "K_strata": 1,
             "lm_arr": np.array([0], dtype=np.int64),
-            "Z_sub": Z_c,
             "K_coarse_full": None,
             "n_comp": 1,
             "comp_labels": np.zeros(N, dtype=np.int64),
@@ -86,27 +84,41 @@ def build_pure_graph_manifold(Z: np.ndarray, donor_idx: np.ndarray, D: int, X: n
             "k_eff": 1,
         }
 
-    # 1. Exact deterministic farthest-point landmarking (automatically places landmarks on isolated rare islands first!)
+    # 1. Deterministic farthest-point landmarking (locks isolated rare populations first)
     lm_arr = _deterministic_farthest_point(Z_c, K_target)
-    L_pts = Z_c[lm_arr]
+    L_pts = Z_c[lm_arr].copy()
     K_tot = len(lm_arr)
     if K_tot <= 1:
         return {
             "strata": np.zeros(N, dtype=np.int64),
             "K_strata": 1,
             "lm_arr": lm_arr,
-            "Z_sub": Z_c,
             "K_coarse_full": None,
             "n_comp": 1,
             "comp_labels": np.zeros(N, dtype=np.int64),
             "m_int": 1.0,
             "k_eff": 1,
         }
-    L_norm2 = np.sum(L_pts ** 2, axis=1)
 
-    # 2. Streaming Voronoi assignment of all N cells (O(N * K * r), ~50 MB peak RAM at 10M cells!)
+    # 2. Five deterministic streaming Lloyd Voronoi iterations (rotation- & cell-order-invariant):
+    # preserves dedicated landmarks on isolated rare niches while evenly partitioning the dense manifold core.
     strata = np.empty(N, dtype=np.int64)
     blk = 200_000
+    for _ in range(5):
+        L_norm2 = np.sum(L_pts ** 2, axis=1)
+        sums = np.zeros((K_tot, r), dtype=np.float64)
+        cnts = np.zeros(K_tot, dtype=np.int64)
+        for s in range(0, N, blk):
+            e = min(N, s + blk)
+            d2_b = L_norm2[None, :] - 2.0 * (Z_c[s:e] @ L_pts.T)
+            st_b = np.argmin(d2_b, axis=1)
+            strata[s:e] = st_b
+            np.add.at(sums, st_b, Z_c[s:e])
+            cnts += np.bincount(st_b, minlength=K_tot)
+        non_empty = cnts > 0
+        L_pts[non_empty] = sums[non_empty] / cnts[non_empty, None]
+
+    L_norm2 = np.sum(L_pts ** 2, axis=1)
     for s in range(0, N, blk):
         e = min(N, s + blk)
         d2_b = L_norm2[None, :] - 2.0 * (Z_c[s:e] @ L_pts.T)
@@ -143,7 +155,6 @@ def build_pure_graph_manifold(Z: np.ndarray, donor_idx: np.ndarray, D: int, X: n
         "strata": strata,
         "K_strata": K_tot,
         "lm_arr": lm_arr,
-        "Z_sub": Z_c,
         "K_coarse_full": Kc,
         "n_comp": int(n_comp),
         "comp_labels": comp_lm[strata],
@@ -152,104 +163,22 @@ def build_pure_graph_manifold(Z: np.ndarray, donor_idx: np.ndarray, D: int, X: n
     }
 
 
-def apply_within_donor_tangent_debiasing(
-    Y,
-    Z_c: np.ndarray,
-    donor_idx: np.ndarray,
-    strata: np.ndarray,
-    ell: np.ndarray,
-    C_kdg: np.ndarray,
-    L_kd: np.ndarray,
-    psi_kg: np.ndarray,
-    X: np.ndarray,
-    D: int,
-    K: int,
-    m_int: float = 4.0,
-):
-    """Rotation-invariant zero-donor-df within-donor local-PCA tangent debiasing inside each micro-stratum."""
-    is_sp = sp.issparse(Y)
-    Y_csr = Y.tocsr() if is_sp else np.asarray(Y, dtype=np.float64)
+def classify_identifiable_strata(L_kd: np.ndarray, X: np.ndarray):
+    """Identify micro-strata with full-rank donor design support vs DA-only strata (zero count mutation)."""
+    K = L_kd.shape[0]
     p = X.shape[1]
-    r_max = int(np.clip(np.ceil(m_int), 1, min(4, Z_c.shape[1]))) if Z_c.shape[1] > 0 else 0
-    C_out = C_kdg.copy()
     valid_strata = np.zeros(K, dtype=bool)
     da_only_strata = np.zeros(K, dtype=bool)
-
     for k in range(K):
-        L_d_k = L_kd[k]
-        present = L_d_k > 0
+        present = L_kd[k] > 0
         n_pres = int(np.sum(present))
         if n_pres == 0:
             continue
         if n_pres <= p or np.linalg.matrix_rank(X[present]) < p:
             da_only_strata[k] = True
-            continue
-        valid_strata[k] = True
-
-        if r_max <= 0:
-            continue
-        idx_k = np.where(strata == k)[0]
-        if len(idx_k) <= n_pres + r_max:
-            continue
-
-        d_k = donor_idx[idx_k]
-        ed_k = ell[idx_k]
-        Zk_raw = Z_c[idx_k]
-        Zk_centered = Zk_raw - Zk_raw.mean(axis=0, keepdims=True)
-        if Zk_centered.shape[1] > r_max:
-            # Fast O(n_k * r^2) Gram eigendecomposition (exact mathematical equivalent of SVD, 50x faster at 10M cells!)
-            gram_k = Zk_centered.T @ Zk_centered
-            ev_k, ec_k = np.linalg.eigh(gram_k)
-            ord_k = np.argsort(ev_k)[::-1]
-            ev_k = np.maximum(ev_k[ord_k], 0.0)
-            s_k = np.sqrt(ev_k)
-            r_tan = min(r_max, int(np.sum(s_k > 1e-8 * max(float(s_k[0]), 1e-12))))
-            if r_tan == 0:
-                continue
-            V_k = ec_k[:, ord_k[:r_tan]]
-            Zk = Zk_centered @ V_k
         else:
-            r_tan = Zk_centered.shape[1]
-            Zk = Zk_centered
-
-        z_bar_d = np.zeros((D, r_tan), dtype=np.float64)
-        for d in np.where(present)[0]:
-            md = (d_k == d)
-            z_bar_d[d] = (ed_k[md] @ Zk[md]) / L_d_k[d]
-        u_k = z_bar_d[present].mean(axis=0)
-
-        dz_all = Zk - z_bar_d[d_k]
-        S_zz = (dz_all.T * ed_k) @ dz_all
-        reg = 1e-3 * max(float(np.trace(S_zz)) / r_tan, 1e-12)
-        if is_sp:
-            # Zero-copy O(nnz_k * r_tan) SpMM without slicing/copying Y_csr!
-            r_rows = np.repeat(np.arange(r_tan, dtype=np.int32), len(idx_k))
-            r_cols = np.tile(idx_k.astype(np.int32), r_tan)
-            M_dz = sp.csr_matrix((dz_all.T.ravel(), (r_rows, r_cols)), shape=(r_tan, Y_csr.shape[0]))
-            S_zy = (M_dz @ Y_csr).toarray()
-        else:
-            S_zy = dz_all.T @ Y_csr[idx_k]
-        slope_rg = np.linalg.solve(S_zz + reg * np.eye(r_tan), S_zy)
-
-        Ck = C_out[k]
-        rate_pool_k = Ck[present].sum(axis=0) / max(L_d_k[present].sum(), 1e-12)
-        mean_ell_k = float(np.mean(ed_k))
-        var_per_ell = np.maximum(rate_pool_k * (1.0 + psi_kg[k] * mean_ell_k * rate_pool_k), 1e-12)
-        q_slope = np.maximum(np.sum(slope_rg * S_zy, axis=0), 0.0)
-        chi2_slope = q_slope / var_per_ell
-        # Positive-part James-Stein shrinkage around expected noise chi^2_r_tan = r_tan
-        js_shrink = np.maximum(0.0, 1.0 - float(r_tan) / np.maximum(chi2_slope, 1e-12))
-        slope_shrunk = slope_rg * js_shrink[None, :]
-
-        for d in np.where(present)[0]:
-            shift_rate = (z_bar_d[d] - u_k) @ slope_shrunk
-            rate_d = Ck[d] / L_d_k[d]
-            denom_r = np.maximum(0.5 * (rate_d + rate_pool_k), 1e-10)
-            delta_log = np.clip(shift_rate / denom_r, -2.0, 2.0)
-            Ck[d] = Ck[d] * np.exp(-delta_log)
-        C_out[k] = Ck
-
-    return C_out, valid_strata, da_only_strata
+            valid_strata[k] = True
+    return valid_strata, da_only_strata
 
 
 def build_standardized_atom(

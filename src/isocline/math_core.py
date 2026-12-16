@@ -350,31 +350,31 @@ def signal_free_kurtosis_and_geff(res_dg: np.ndarray, W_dg: np.ndarray, X: np.nd
     return kappa4_donor, float(np.clip(geff_ratio, 1e-4, 1.0))
 
 
-def _inv_trigamma(y: float) -> float:
-    if y <= 1e-7:
-        return 1e6
-    if y > 1e7:
-        return 1.0 / np.sqrt(y)
-    x = 0.5 + 1.0 / y
-    for _ in range(15):
-        tri = float(special.polygamma(1, x))
-        tetra = float(special.polygamma(2, x))
-        dx = tri * (1.0 - tri / y) / tetra
-        x = max(x + dx, 1e-6)
-        if abs(dx) < 1e-11 * x:
-            break
-    return float(x)
+def smyth_phipson_eb(
+    s2: np.ndarray,
+    df_vec: np.ndarray,
+    log_mean: np.ndarray | None = None,
+    mean_mu_eff: np.ndarray | None = None,
+    robust: bool = True,
+):
+    """Robust Empirical Bayes variance moderation with monotone upper-tail prior-df protection.
 
-
-def smyth_phipson_eb(s2: np.ndarray, df_vec: np.ndarray, log_mean: np.ndarray | None = None, robust: bool = True):
-    """Exact Robust Smyth-Phipson Empirical Bayes variance moderation (unbiased Winsorized mean + exact d0_g)."""
+    1. Fits a median log-dispersion trend against log mean expression.
+    2. Estimates finite prior degrees of freedom d0_global by matching the observed upper half-spread
+       Q_90 - Q_50 of log-dispersion residuals on continuous-count genes (mean_mu_eff >= 5) against
+       the theoretical upper half-spread of log F(df_med, d0) via bisection.
+    3. Anchors s2_prior using the theoretical median of log F(df_g, d0_global).
+    4. Protects extreme hypervariable upper-tail genes via log-survival order-statistic prior-df
+       matching (rankdata average for exact tie/permutation invariance) followed by a running-minimum
+       monotone envelope so d0_g is non-increasing with tail extremity.
+    """
     s2 = np.asarray(s2, dtype=np.float64)
     df_vec = np.asarray(df_vec, dtype=np.float64)
     G = len(s2)
-    # Fixed strict inequality: df_vec >= 0.5 (never skips genes floored at 0.5!)
     valid = np.isfinite(s2) & (s2 > 1e-12) & np.isfinite(df_vec) & (df_vec >= 0.5)
-    if np.sum(valid) < 10:
-        s0 = float(np.nanmedian(s2[valid])) if np.any(valid) else 1.0
+    n_val = int(np.sum(valid))
+    if n_val < 10:
+        s0 = float(np.nanmedian(s2[valid])) if n_val > 0 else 1.0
         return {
             "s2_post": np.where(valid, s2, s0),
             "s2_prior": np.full(G, s0),
@@ -383,57 +383,99 @@ def smyth_phipson_eb(s2: np.ndarray, df_vec: np.ndarray, log_mean: np.ndarray | 
             "d0_global": 0.0,
         }
 
+    # Estimate continuous-chi^2 prior df on continuous-count genes (mean_mu_eff >= 5) when available
+    if mean_mu_eff is not None:
+        inf_mask = valid & (np.asarray(mean_mu_eff, dtype=np.float64) >= 5.0)
+        if int(np.sum(inf_mask)) < 30:
+            inf_mask = valid
+    else:
+        inf_mask = valid
+
     z = np.log(np.maximum(s2, 1e-12))
-    e = np.zeros(G, dtype=np.float64)
-    # Exact Smyth (2004) unbiased log-variance center: E[log(s2_g) - digamma(df_g/2) + log(df_g/2)] == log(sigma_g^2)!
-    e[valid] = z[valid] - special.digamma(0.5 * df_vec[valid]) + np.log(0.5 * df_vec[valid])
+    med_chi2_shift = np.zeros(G, dtype=np.float64)
+    med_chi2_shift[valid] = np.log(np.maximum(stats.chi2.ppf(0.5, df_vec[valid]) / df_vec[valid], 1e-12))
+    z_adj = z - med_chi2_shift
 
-    def _rob_mean(arr):
-        if len(arr) < 10:
-            return float(np.mean(arr))
-        lo, hi = np.quantile(arr, [0.02, 0.98])
-        return float(np.mean(np.clip(arr, lo, hi)))
-
-    # Use Winsorized mean (NOT median, which is biased +12..19% high on left-skewed log chi^2 at small df!)
-    if log_mean is not None and np.sum(valid) >= 40:
+    if log_mean is not None and n_val >= 40:
         lm = np.asarray(log_mean, dtype=np.float64)
-        n_knots = min(12, max(3, int(np.sqrt(np.sum(valid)) / 6)))
+        n_knots = min(12, max(3, int(np.sqrt(n_val) / 6)))
         qs = np.unique(np.quantile(lm[valid], np.linspace(0.02, 0.98, n_knots)))
         if len(qs) >= 2:
             edges = np.concatenate([[-np.inf], 0.5 * (qs[:-1] + qs[1:]), [np.inf]])
             bx, bv = [], []
             for b in range(len(qs)):
                 mb = valid & (lm >= edges[b]) & (lm < edges[b + 1])
-                if np.sum(mb) >= 5:
+                if int(np.sum(mb)) >= 8:
                     bx.append(float(np.median(lm[mb])))
-                    bv.append(_rob_mean(e[mb]))
-            trend_e = np.interp(lm, bx, bv) if len(bx) >= 2 else np.full(G, _rob_mean(e[valid]))
+                    bv.append(float(np.median(z_adj[mb])))
+            trend_z = np.interp(lm, bx, bv) if len(bx) >= 2 else np.full(G, float(np.median(z_adj[valid])))
         else:
-            trend_e = np.full(G, _rob_mean(e[valid]))
+            trend_z = np.full(G, float(np.median(z_adj[valid])))
     else:
-        trend_e = np.full(G, _rob_mean(e[valid]))
+        trend_z = np.full(G, float(np.median(z_adj[valid])))
 
-    r = e[valid] - trend_e[valid]
-    tri_df = special.polygamma(1, 0.5 * df_vec[valid])
-    if robust:
-        lo, hi = np.quantile(r, [0.01, 0.99])
-        var_r = float(np.var(np.clip(r, lo, hi), ddof=1))
+    r_inf = z_adj[inf_mask] - trend_z[inf_mask]
+    df_med = float(np.median(df_vec[inf_mask]))
+
+    def _th_hi(d0_val: float) -> float:
+        return float(
+            np.log(max(stats.f.ppf(0.90, df_med, d0_val), 1e-15) / max(stats.f.ppf(0.50, df_med, d0_val), 1e-15))
+        )
+
+    obs_hi = float(np.quantile(r_inf, 0.90) - np.quantile(r_inf, 0.50))
+    d0_max = 100.0
+    if obs_hi <= _th_hi(d0_max):
+        d0_global = d0_max
+    elif obs_hi >= _th_hi(0.5):
+        d0_global = 0.5
     else:
-        var_r = float(np.var(r, ddof=1))
+        lo_l, hi_l = np.log(0.5), np.log(d0_max)
+        for _ in range(40):
+            mid = 0.5 * (lo_l + hi_l)
+            if _th_hi(np.exp(mid)) > obs_hi:
+                lo_l = mid
+            else:
+                hi_l = mid
+        d0_global = float(np.exp(0.5 * (lo_l + hi_l)))
 
-    excess_tri = var_r - float(np.mean(tri_df))
-    d0_global = 1e4 if excess_tri <= 1e-5 else float(np.clip(2.0 * _inv_trigamma(excess_tri), 0.5, 1e4))
-    s2_prior = np.exp(trend_e + special.digamma(0.5 * d0_global) - np.log(0.5 * d0_global))
+    f_med_shift = np.zeros(G, dtype=np.float64)
+    f_med_shift[valid] = np.log(np.maximum(stats.f.ppf(0.5, df_vec[valid], d0_global), 1e-12)) - med_chi2_shift[valid]
+    s2_prior = np.exp(trend_z - f_med_shift)
 
+    # Order-statistic upper-tail prior-df adjustment in log-survival space (underflow-proof & tie-invariant)
+    # followed by a running-minimum monotone envelope in tail extremity (non-increasing d0_g).
     d0_vec = np.full(G, d0_global, dtype=np.float64)
     if robust:
-        f_ratio = np.where(valid, s2 / np.maximum(s2_prior, 1e-12), 1.0)
-        p_out = np.where(valid, stats.f.sf(f_ratio, np.maximum(df_vec, 0.5), d0_global), 1.0)
-        out_mask = valid & (p_out < 0.05) & (f_ratio > 1.0)
-        if np.any(out_mask):
-            po = np.clip(p_out[out_mask], 0.0, 0.05 - 1e-12)
-            d0_cap = df_vec[out_mask] * (po / np.maximum(0.05 - po, 1e-12))
-            d0_vec[out_mask] = np.minimum(d0_global, d0_cap)
+        val_idx = np.where(valid)[0]
+        fr_v = s2[val_idx] / np.maximum(s2_prior[val_idx], 1e-12)
+        df_v = np.maximum(df_vec[val_idx], 0.5)
+        log_p_out_v = stats.f.logsf(fr_v, df_v, d0_global)
+        ranks = stats.rankdata(log_p_out_v, method="average")
+        p_exp_v = (ranks - 0.5) / float(n_val)
+        log_p_exp_v = np.log(p_exp_v)
+        d0_val = np.full(n_val, d0_global, dtype=np.float64)
+        out_m = (fr_v > 1.0) & (log_p_out_v < log_p_exp_v) & (p_exp_v < 0.5)
+        if np.any(out_m):
+            fr_o = fr_v[out_m]
+            df_o = df_v[out_m]
+            lpe_o = log_p_exp_v[out_m]
+            lo = np.full(len(fr_o), np.log(0.1))
+            hi = np.full(len(fr_o), np.log(d0_global))
+            lsf_lo = stats.f.logsf(fr_o, df_o, 0.1)
+            for _ in range(32):
+                mid = 0.5 * (lo + hi)
+                lsf_m = stats.f.logsf(fr_o, df_o, np.exp(mid))
+                hi = np.where(lsf_m < lpe_o, mid, hi)
+                lo = np.where(lsf_m >= lpe_o, mid, lo)
+            d0_sol = np.where(lsf_lo < lpe_o, 0.0, np.exp(0.5 * (lo + hi)))
+            d0_val[out_m] = np.minimum(d0_global, d0_sol)
+        # Monotone running-minimum envelope across unique sorted log_p_out_v (least -> most extreme):
+        # preserves exact permutation invariance across tied log_p_out_v values and guarantees monotonicity!
+        uniq_lp, inv_u = np.unique(-log_p_out_v, return_inverse=True)  # ascending tail extremity
+        min_per_u = np.full(len(uniq_lp), d0_global, dtype=np.float64)
+        np.minimum.at(min_per_u, inv_u, d0_val)
+        env_u = np.minimum.accumulate(min_per_u)
+        d0_vec[val_idx] = env_u[inv_u]
 
     df_total = d0_vec + np.maximum(df_vec, 0.0)
     s2_post = np.where(valid, (d0_vec * s2_prior + df_vec * s2) / np.maximum(df_total, 1e-12), s2_prior)
@@ -765,7 +807,8 @@ def fit_isocline_atom(
     df_eff = np.maximum(df_count / (1.0 + 0.5 * kappa4_donor), 0.5)
 
     log_mean = np.log1p(np.mean(Ca / La[:, None], axis=0) * np.median(La))
-    eb = smyth_phipson_eb(s2_raw, df_eff, log_mean=log_mean, robust=True)
+    mean_mu_eff = np.mean(mu_full / np.maximum(ka[:, None], 1e-12), axis=0)
+    eb = smyth_phipson_eb(s2_raw, df_eff, log_mean=log_mean, mean_mu_eff=mean_mu_eff, robust=True)
     s2_post = eb["s2_post"]
     df_total = eb["df_total"]
 
@@ -902,7 +945,8 @@ def fit_paired_isocline_atom(
     kappa4_p, geff_p = signal_free_kurtosis_and_geff(res_pair, pf["w_pair"], Xb)
     df_eff = np.maximum(df_count / (1.0 + 0.5 * kappa4_p), 0.5)
 
-    eb = smyth_phipson_eb(s2_raw, df_eff, log_mean=lm_e, robust=True)
+    mean_mu_p = 0.5 * (np.mean(pf["mu_n"] / np.maximum(knb[:, None], 1e-12), axis=0) + np.mean(pf["mu_p"] / np.maximum(kpb[:, None], 1e-12), axis=0))
+    eb = smyth_phipson_eb(s2_raw, df_eff, log_mean=lm_e, mean_mu_eff=mean_mu_p, robust=True)
     s2_post = eb["s2_post"]
     # Propagate exact paired-pole gauge uncertainty: delta_gamma_d = gamma_pos[d] - gamma_neg[d]
     # Cov(delta_gamma) = S_pp + S_nn - S_pn - S_np, tempered by geff_p!

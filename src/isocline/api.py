@@ -19,7 +19,7 @@ from .math_core import (
 )
 from .manifold import (
     build_pure_graph_manifold,
-    apply_within_donor_tangent_debiasing,
+    classify_identifiable_strata,
     build_standardized_atom,
     combine_weighted_simes,
     interpolate_cell_isoclines,
@@ -144,12 +144,25 @@ def _auto_pca_embedding(Y, donor_idx: np.ndarray, D: int, n_comps: int = 15) -> 
     G_sub = Y_dc.shape[1]
     if N >= G_sub:
         gram = Y_dc.T @ Y_dc
-        evals, evecs = np.linalg.eigh(gram)
-        order = np.argsort(evals)[::-1][:n_c]
-        V = evecs[:, order]
+        evals_all, evecs_all = np.linalg.eigh(gram)
+        ord_all = np.argsort(evals_all)[::-1]
+        evals = np.maximum(evals_all[ord_all], 0.0)
+        V_all = evecs_all[:, ord_all]
     else:
-        _, _, vt = np.linalg.svd(Y_dc, full_matrices=False)
-        V = vt[:n_c].T
+        _, s_all, vt_all = np.linalg.svd(Y_dc, full_matrices=False)
+        evals = s_all ** 2
+        V_all = vt_all.T
+
+    # Gavish-Donoho (2014) Eq. 11 optimal hard singular-value threshold to drop trailing pure-noise PCs
+    m_dim, n_dim = float(min(N, G_sub)), float(max(N, G_sub))
+    beta = m_dim / max(n_dim, 1.0)
+    omega_sv = 0.56 * (beta ** 3) - 0.95 * (beta ** 2) + 1.82 * beta + 1.43
+    nz = evals[evals > 1e-12 * max(float(evals[0]), 1e-12)]
+    s_med = float(np.median(np.sqrt(nz))) if len(nz) > 0 else 0.0
+    ev_thresh = (omega_sv * s_med) ** 2
+    n_keep = max(1, min(n_c, int(np.sum(evals[:n_c] > ev_thresh))))
+
+    V = V_all[:, :n_keep]
     # Canonical sign convention so eigenvectors are 100% deterministic across platforms
     max_abs_idx = np.argmax(np.abs(V), axis=0)
     signs = np.sign(V[max_abs_idx, np.arange(V.shape[1])])
@@ -363,18 +376,12 @@ def de(
         mode_name = "discrete_strata"
         basis_used = f"strata:{strata_key}"
     else:
-        if basis == "within_donor_pca":
+        if basis in ("auto", "within_donor_pca"):
+            # Always construct Isocline's condition-orthogonal within-donor state PCA by default
+            # (never silently hijacking an unintegrated adata.obsm['X_pca'] that splits conditions!).
+            # Users who want a specific pre-integrated embedding pass its name explicitly (e.g. basis='X_harmony').
             Z = _auto_pca_embedding(Y, donor_idx, D, n_comps=15)
             basis_used = "within_donor_pca"
-        elif basis == "auto":
-            if "X_pca" in adata.obsm:
-                Z = np.asarray(adata.obsm["X_pca"], dtype=np.float64)
-                if not np.all(np.isfinite(Z)):
-                    raise ValueError("Embedding adata.obsm['X_pca'] contains NaN or Inf values.")
-                basis_used = "obsm:X_pca"
-            else:
-                Z = _auto_pca_embedding(Y, donor_idx, D, n_comps=15)
-                basis_used = "within_donor_pca"
         elif basis in adata.obsm:
             Z = np.asarray(adata.obsm[basis], dtype=np.float64)
             if not np.all(np.isfinite(Z)):
@@ -391,12 +398,10 @@ def de(
         stratum_names = [f"stratum_{k}" for k in range(K)]
         mode_name = "continuous_manifold"
 
-    # Step 1: Single streaming pass for all K micro-strata sufficient statistics
+    # Step 1: Single streaming pass for all K micro-strata sufficient statistics (exact un-mutated counts!)
     st_all = compute_strata_sufficient_stats(Y, donor_idx, strata, K=K, D=D, backend=b)
-    C_kdg, valid_strata, da_only_strata = apply_within_donor_tangent_debiasing(
-        Y, mf["Z_sub"], donor_idx, strata, st_all["ell"],
-        st_all["C"], st_all["L"], st_all["psi_cell"], X, D, K, m_int=mf["m_int"],
-    )
+    C_kdg = st_all["C"]
+    valid_strata, da_only_strata = classify_identifiable_strata(st_all["L"], X)
     L_kd, kappa_kd, rho_kd, psi_kg = st_all["L"], st_all["kappa"], st_all["rho"], st_all["psi_cell"]
 
     # Design-blind shared reference stratum measure pi_k across well-covered overlap strata

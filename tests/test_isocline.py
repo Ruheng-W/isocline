@@ -341,3 +341,83 @@ def test_explicit_basis_error_and_exact_covariate_token_matching():
         isocline.de(adata, "donor", "~ genotype", "genotype[T.WT]", basis="X_nonexistent")
     r = isocline.de(adata, "donor", "~ genotype", "genotype[T.WT]", basis=None, backend="cpp")
     assert len(r.table) == 40
+
+
+def test_paired_small_df_no_d0_cliff():
+    """Regression test: paired bulk (df_resid=3) estimates finite d0_global without a
+    d0=10000 vs df=3 cliff burying modestly overdispersed strong DE genes."""
+    rng = np.random.default_rng(2026)
+    D, G = 8, 2500
+    donors = ["N1", "N1", "N2", "N2", "N3", "N3", "N4", "N4"]
+    trt = ["untrt", "trt"] * 4
+    meta = pd.DataFrame({"donor": donors, "dex": pd.Categorical(trt, categories=["untrt", "trt"])}, index=[f"S{i}" for i in range(D)])
+    base = np.exp(rng.normal(5.0, 1.5, size=G))
+    base[:900] = rng.uniform(0.2, 2.0, size=900)
+    disp = 0.02 * (8.0 / rng.chisquare(8.0, size=G))
+    lfc = np.zeros(G)
+    lfc[900:910] = 3.5 * np.log(2.0)
+    disp[900:905] = 0.02
+    disp[905:910] = 0.08
+    donor_eff = rng.normal(0.0, 0.4, size=(4, G))[np.repeat(np.arange(4), 2)]
+    mu = base[None, :] * np.exp(donor_eff + np.outer([0, 1] * 4, lfc))
+    r_nb = 1.0 / np.clip(disp, 1e-4, 5.0)[None, :]
+    lam = rng.gamma(r_nb, mu / r_nb)
+    Y = rng.poisson(lam).astype(np.float64)
+    res = isocline.bulk(pd.DataFrame(Y, index=meta.index), meta, "~ donor + dex", "dex[T.trt]", backend="cpp")
+    assert res.diagnostics["d0_global"] < 50.0, f"d0_global saturated at {res.diagnostics['d0_global']}"
+    p_low = res.table["pval"].values[900:905]
+    p_hi = res.table["pval"].values[905:910]
+    assert np.all(p_hi < 1e-4), f"High-disp DE genes buried by cliff: {p_hi}"
+    assert np.max(np.log10(np.maximum(p_hi, 1e-300)) - np.log10(np.maximum(p_low, 1e-300))) < 15.0
+
+
+def test_eb_tie_permutation_invariance_and_monotonicity():
+    """Regression test: smyth_phipson_eb is strictly gene-permutation invariant on tied &
+    underflowed extreme outliers and yields monotone non-decreasing s2_post in s2."""
+    rng = np.random.default_rng(707)
+    # (a) 20 identical extreme outlier genes + 5 distinct float64-underflow extreme genes
+    s2 = rng.chisquare(3.0, size=500) / 3.0
+    s2[:20] = 50.0
+    s2[20:25] = [1e7, 2e7, 3e7, 4e7, 5e7]
+    df_v = np.full(500, 3.0)
+    eb1 = smyth_phipson_eb(s2, df_v, robust=True)
+    perm = rng.permutation(500)
+    eb2 = smyth_phipson_eb(s2[perm], df_v[perm], robust=True)
+    inv_p = np.argsort(perm)
+    assert np.max(np.abs(eb1["d0_vec"] - eb2["d0_vec"][inv_p])) < 1e-12
+    assert np.max(np.abs(eb1["s2_post"] - eb2["s2_post"][inv_p])) < 1e-10
+    # Identical genes must get bit-identical d0_vec
+    assert np.ptp(eb1["d0_vec"][:20]) == 0.0
+    # Strict monotonicity of s2_post and non-increasing d0_vec across ascending s2
+    ord_s = np.argsort(s2)
+    assert np.all(np.diff(eb1["d0_vec"][ord_s]) <= 1e-12)
+    assert np.all(np.diff(eb1["s2_post"][ord_s]) >= -1e-10)
+
+
+def test_default_basis_composition_null_and_condition_split_immunity():
+    """Regression test: default basis='auto' (a) controls composition-only trajectory nulls
+    without linear-OLS count-rescaling overshoot, and (b) ignores a stored condition-split X_pca."""
+    rng = np.random.default_rng(4242)
+    D, n_per, G = 12, 300, 600
+    N = D * n_per
+    d_idx = np.repeat(np.arange(D), n_per)
+    c_idx = (d_idx >= 6).astype(int)
+    t = np.where(c_idx == 0, rng.normal(-0.8, 0.5, N), rng.normal(0.8, 0.5, N))
+    base = rng.normal(-6.2, 1.0, G)
+    t_slope = np.zeros(G); t_slope[:30] = -1.2; t_slope[30:60] = +1.2
+    u = rng.normal(0, 0.12, (D, G))
+    # (a) Pure composition-shift NULL (ZERO true DE at fixed cell state!)
+    log_r0 = base[None, :] + np.outer(t, t_slope) + u[d_idx]
+    rates0 = np.exp(log_r0); rates0 /= rates0.sum(axis=1, keepdims=True)
+    Y0 = sp.csr_matrix(rng.poisson(2000.0 * rates0).astype(np.float64))
+    obs = pd.DataFrame({"d": [f"D{i}" for i in d_idx], "c": ["B" if ci else "A" for ci in c_idx]})
+    r_null = isocline.de(ad.AnnData(X=Y0, obs=obs), "d", "~ c", "c[T.B]", basis="auto", backend="cpp")
+    assert r_null.diagnostics["basis_used"] == "within_donor_pca"
+    assert int((r_null.table["padj"].values[:60] < 0.05).sum()) <= 10
+
+    # (b) Stored poisoned X_pca separating conditions must be ignored by basis='auto'
+    ad_poison = ad.AnnData(X=Y0, obs=obs)
+    ad_poison.obsm["X_pca"] = np.column_stack([c_idx * 100.0, rng.standard_normal((N, 4))])
+    r_p = isocline.de(ad_poison, "d", "~ c", "c[T.B]", basis="auto", backend="cpp")
+    assert r_p.diagnostics["basis_used"] == "within_donor_pca"
+    assert np.max(np.abs(r_null.table["pval"].values - r_p.table["pval"].values)) < 1e-12
