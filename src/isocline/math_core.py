@@ -1,4 +1,4 @@
-"""Core count-physics statistical engine for Isocline v0.2.0."""
+"""Core count-physics statistical engine for Isocline v0.3.0."""
 from __future__ import annotations
 import warnings
 import numpy as np
@@ -16,6 +16,8 @@ from ._backends import (
     pairwise_shifts,
     accumulate_csr_chunk,
     accumulate_psi_chunk,
+    _orthonormalize_design,
+    _backtransform_cov,
 )
 
 
@@ -303,13 +305,13 @@ def compute_strata_sufficient_stats(
             else:
                 arr_c = np.asarray(blk, dtype=np.float64)
                 for k in range(K):
-                    mk = (s_c == k)
-                    if not np.any(mk):
+                    mk_mask = (s_c == k)
+                    if not np.any(mk_mask):
                         continue
                     for d in range(D):
                         if L[k, d] <= 0 or rho[k, d] >= 0.999 or cnt[k, d] < 2:
                             continue
-                        mkd = mk & (d_c == d)
+                        mkd = mk_mask & (d_c == d)
                         if not np.any(mkd):
                             continue
                         lam = C[k, d] / L[k, d]
@@ -349,10 +351,11 @@ def compute_strata_sufficient_stats(
         else:
             psi_cell[k] = np.clip(psi_raw[k], 0.0, 500.0)
 
-    return {
+    out_dict = {
         "C": C, "L": L, "kappa": kappa, "rho": rho, "psi_cell": psi_cell,
         "count": cnt, "ell": ell, "frac_non_int": frac_ni,
     }
+    return out_dict
 
 
 def _binned_median_trend(x_vals: np.ndarray, y_vals: np.ndarray, max_bins: int = 10, min_per_bin: int = 8, trim: tuple[float, float] | None = None):
@@ -382,7 +385,7 @@ def _binned_median_trend(x_vals: np.ndarray, y_vals: np.ndarray, max_bins: int =
 
 
 def fit_smooth_dispersion_trend(
-    C_dg, L_d, kappa_d, rho_d, psi_g, gamma_d, X, offset_dg=None, block_id=None, phi_cell_override=None
+    C_dg, L_d, kappa_d, rho_d, psi_g, gamma_d, X, offset_dg=None, block_id=None, phi_cell_override=None,
 ):
     """Estimate smooth mean-dispersion trend tau2_trend(log_mean_g), projecting out block intercepts when given."""
     D, G = C_dg.shape
@@ -567,30 +570,59 @@ def pairwise_hodge_gauge(
     return gamma, v_donor
 
 
-def _contract_gauge_variance_od(
-    Finv_c: np.ndarray, Xa: np.ndarray, w_full: np.ndarray, v_active: np.ndarray, block_id: np.ndarray | None = None,
+def _score_influence_matrix(
+    Finv_c: np.ndarray, Xa: np.ndarray, w_full: np.ndarray,
+    block_id: np.ndarray | None = None,
+    re_block_id: np.ndarray | None = None,
+    re_rho_g: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Exact O(G * D * q^2) gauge variance contraction for Sigma = P_orth diag(v) P_orth (zero D x D matrix)."""
-    Ge, q, p = Finv_c.shape
+    """Compute exact (Ge, q, Da) linear-predictor influence A[g, i, d] = d(beta_{c,i}) / d(eta_d)."""
+    Ge, q, _ = Finv_c.shape
     Da = Xa.shape[0]
-    if not np.any(v_active > 0):
-        return np.zeros((Ge, q, q), dtype=np.float64)
     if block_id is not None:
-        # Exact Schur-complement score influence: A[g, i, d] = sum_j Sinv_c[g, i, j] * w[d,g] * (X[d,j] - xbar_b[b,g,j])
         B_a = int(np.max(block_id)) + 1
         B_ind = sp.csr_matrix((np.ones(Da, dtype=np.float64), (block_id, np.arange(Da))), shape=(B_a, Da))
         A_b = np.maximum(B_ind @ w_full, 1e-15)  # (B_a, Ge)
-        # Compute M_raw[g, i, d] = (Finv_c @ Xa.T)[g, i, d], then subtract block w-weighted mean along d!
-        FX = Finv_c @ Xa.T  # (Ge, q, Da)
-        A = FX * w_full.T[:, None, :]
-        # For each contrast row i, block sum of A[g, i, d] is (A[:, i, :] @ B_ind.T), subtract w_full * block_sum / A_b!
+        A = (Finv_c @ Xa.T) * w_full.T[:, None, :]
         B_T = B_ind.T
         for i in range(q):
             bsum = A[:, i, :] @ B_T  # (Ge, B_a)
             bmean = (bsum / A_b.T)[:, block_id]  # (Ge, Da)
             A[:, i, :] -= bmean * w_full.T
-    else:
-        A = (Finv_c @ Xa.T) * w_full.T[:, None, :]
+        return A
+    if re_block_id is not None and re_rho_g is not None:
+        uniq_b, inv_b = np.unique(re_block_id, return_inverse=True)
+        B_a = len(uniq_b)
+        m_b = np.maximum(np.bincount(inv_b, minlength=B_a).astype(np.float64), 1.0)
+        B_T = sp.csr_matrix((np.ones(Da, dtype=np.float64), (np.arange(Da), inv_b)), shape=(Da, B_a))
+        sw = np.sqrt(np.maximum(w_full.T, 0.0))
+        FX_w = (Finv_c @ Xa.T) * sw[:, None, :]
+        rho_c = np.clip(re_rho_g, 0.0, 0.99)
+        omr = np.maximum(1.0 - rho_c, 1e-6)[:, None]
+        eta_gb = (m_b[None, :] * rho_c[:, None]) / (1.0 + (m_b[None, :] - 1.0) * rho_c[:, None])
+        A = np.empty_like(FX_w)
+        for i in range(q):
+            bmean = (FX_w[:, i, :] @ B_T) / m_b[None, :]
+            rinv_v = (FX_w[:, i, :] - (eta_gb * bmean)[:, inv_b]) / omr
+            A[:, i, :] = rinv_v * sw
+        return A
+    return (Finv_c @ Xa.T) * w_full.T[:, None, :]
+
+
+def _contract_gauge_variance_od(
+    Finv_c: np.ndarray, Xa: np.ndarray, w_full: np.ndarray, v_active: np.ndarray,
+    block_id: np.ndarray | None = None,
+    re_block_id: np.ndarray | None = None,
+    re_rho_g: np.ndarray | None = None,
+    A_pre: np.ndarray | None = None,
+) -> np.ndarray:
+    """Exact O(G * D * q^2) gauge variance contraction for Sigma = P_orth diag(v) P_orth (zero D x D matrix)."""
+    Ge, q, _ = Finv_c.shape
+    if not np.any(v_active > 0):
+        return np.zeros((Ge, q, q), dtype=np.float64)
+    A = A_pre if A_pre is not None else _score_influence_matrix(
+        Finv_c, Xa, w_full, block_id=block_id, re_block_id=re_block_id, re_rho_g=re_rho_g,
+    )
     A_c = A - np.mean(A, axis=2, keepdims=True)
     if q == 1:
         v_out = np.sum((A_c[:, 0, :] ** 2) * v_active[None, :], axis=1)
@@ -599,8 +631,18 @@ def _contract_gauge_variance_od(
     return np.einsum("gid,gjd->gij", Aw, A_c, optimize=True)
 
 
-def signal_free_kurtosis_and_geff(res_dg: np.ndarray, W_dg: np.ndarray, X: np.ndarray, block_id: np.ndarray | None = None):
-    """Implicit-P_perp O(D * G * p) signal-free residual kurtosis and permutation-invariant G_eff / G."""
+def signal_free_kurtosis_and_geff(
+    res_dg: np.ndarray, W_dg: np.ndarray, X: np.ndarray,
+    block_id: np.ndarray | None = None,
+    white_block_id: np.ndarray | None = None,
+    white_rho: float | np.ndarray | None = None,
+):
+    """Implicit-P_perp O(D * G * p) signal-free residual kurtosis and permutation-invariant G_eff / G.
+
+    When `white_block_id` and `white_rho` are provided (random-intercept mode), applies exact
+    Fuller-Battese whitening R(rho)^{-1/2} before projecting so within-block sample correlation
+    is never misclassified as gene-gene correlation.
+    """
     D, G = res_dg.shape
     p = X.shape[1]
     w_bar = np.maximum(np.median(W_dg, axis=1), 1e-12)
@@ -613,15 +655,12 @@ def signal_free_kurtosis_and_geff(res_dg: np.ndarray, W_dg: np.ndarray, X: np.nd
         nu = D - B - p
         if nu < 2 or G < 10:
             return 0.0, 1.0
-        # Exact O(D * G * p) projection onto complement of span([diag(sw)*I_block, diag(sw)*X])!
         wb_sum = np.maximum(np.bincount(bid, weights=w_bar, minlength=B), 1e-15)
-        # First project out weighted block indicators from Xw and Yw
         Xw = X * sw[:, None]
         xb_w = np.zeros((B, p), dtype=np.float64)
         np.add.at(xb_w, bid, Xw * sw[:, None])
         Xw_bc = Xw - sw[:, None] * (xb_w / wb_sum[:, None])[bid]
         Q_w, _ = np.linalg.qr(Xw_bc, mode="reduced")
-        # h_w = h_block + h_X_orth (exact diagonal of full projection matrix H!)
         h_blk = w_bar / wb_sum[bid]
         h_w = h_blk + np.sum(Q_w ** 2, axis=1)
         diag_p = np.maximum(1.0 - h_w, 1e-6)
@@ -633,7 +672,35 @@ def signal_free_kurtosis_and_geff(res_dg: np.ndarray, W_dg: np.ndarray, X: np.nd
         nu = D - p
         if nu < 2 or G < 10:
             return 0.0, 1.0
-        Q_w, _ = np.linalg.qr(X * sw[:, None], mode="reduced")
+        Xw = X * sw[:, None]
+        if white_block_id is not None and white_rho is not None:
+            uniq_b, inv_b = np.unique(white_block_id, return_inverse=True)
+            Bw = len(uniq_b)
+            if 1 < Bw < D:
+                m_b = np.maximum(np.bincount(inv_b, minlength=Bw).astype(np.float64), 1.0)
+                rho_arr = np.asarray(white_rho, dtype=np.float64)
+                rho_x = float(np.clip(np.median(rho_arr), 0.0, 0.95))
+                if rho_x > 1e-6 or (rho_arr.ndim == 1 and float(np.max(rho_arr)) > 1e-6):
+                    th_x = 1.0 - np.sqrt((1.0 - rho_x) / (1.0 + (m_b - 1.0) * rho_x))
+                    sc_x = 1.0 / np.sqrt(1.0 - rho_x)
+                    xb = np.zeros((Bw, p), dtype=np.float64)
+                    np.add.at(xb, inv_b, Xw)
+                    xb /= m_b[:, None]
+                    Xw = sc_x * (Xw - th_x[inv_b, None] * xb[inv_b])
+                    if rho_arr.ndim == 1 and len(rho_arr) == G:
+                        rg = np.clip(rho_arr, 0.0, 0.95)
+                        th_g = 1.0 - np.sqrt((1.0 - rg[None, :]) / (1.0 + (m_b[:, None] - 1.0) * rg[None, :]))
+                        sc_g = 1.0 / np.sqrt(1.0 - rg)
+                        yb = np.zeros((Bw, G), dtype=np.float64)
+                        np.add.at(yb, inv_b, Yw)
+                        yb /= m_b[:, None]
+                        Yw = sc_g[None, :] * (Yw - th_g[inv_b] * yb[inv_b])
+                    else:
+                        yb = np.zeros((Bw, G), dtype=np.float64)
+                        np.add.at(yb, inv_b, Yw)
+                        yb /= m_b[:, None]
+                        Yw = sc_x * (Yw - th_x[inv_b, None] * yb[inv_b])
+        Q_w, _ = np.linalg.qr(Xw, mode="reduced")
         h_blk = None
         h_w = np.sum(Q_w ** 2, axis=1)
         diag_p = np.maximum(1.0 - h_w, 1e-6)
@@ -692,7 +759,12 @@ def signal_free_kurtosis_and_geff(res_dg: np.ndarray, W_dg: np.ndarray, X: np.nd
         MtM = M.T @ M
         # Sum of H_blk[i,j]^2 / (diag_p_i * diag_p_j) within blocks = sum_b (sum_{i in b} h_blk_i / diag_p_i)^2
         b_tr = np.bincount(bid, weights=h_blk / diag_p, minlength=B)
-        c_frob2 = float(D - np.sum((h_w ** 2) / (diag_p ** 2)) + np.sum(MtM * MtM) + np.sum(b_tr ** 2))
+        b_cross = np.zeros((B, p), dtype=np.float64)
+        np.add.at(b_cross, bid, Q_w * (np.sqrt(h_blk) / diag_p)[:, None])
+        c_frob2 = float(
+            D - np.sum((h_w ** 2) / (diag_p ** 2))
+            + np.sum(MtM * MtM) + np.sum(b_tr ** 2) + 2.0 * np.sum(b_cross * b_cross)
+        )
         c4_bar = max(float(np.mean(diag_p ** 2)), 1e-6)
     else:
         M = Q_w / np.sqrt(diag_p)[:, None]
@@ -1056,7 +1128,7 @@ def _estimate_block_random_intercept_var_infl(
     uniq_b, inv_b = np.unique(block_id, return_inverse=True)
     B = len(uniq_b)
     if B <= 1 or B >= Da:
-        return np.ones(Ge, dtype=np.float64), np.ones(Ge, dtype=np.float64), np.ones(Ge, dtype=np.float64), 0.0, float(Da - p)
+        return np.ones(Ge, dtype=np.float64), np.ones(Ge, dtype=np.float64), np.ones(Ge, dtype=np.float64), 0.0, float(Da - p), np.zeros(Ge, dtype=np.float64)
 
     m_b = np.bincount(inv_b, minlength=B).astype(np.float64)
     B_ind = sp.csr_matrix((np.ones(Da, dtype=np.float64), (inv_b, np.arange(Da))), shape=(B, Da))
@@ -1141,7 +1213,148 @@ def _estimate_block_random_intercept_var_infl(
     w_within_df = ((1.0 - rho_g) / m_scale) ** 2
     nu_re = float(df_between) + w_within_df * float(df_within)
     df_ratio = np.clip(nu_re / nu_ind, float(df_between) / nu_ind, 1.0)
-    return var_infl, s2_bias_corr, df_ratio, rho_med, float(df_between)
+    return var_infl, s2_bias_corr, df_ratio, rho_med, float(df_between), rho_g
+
+
+def _solve_random_intercept_gls(
+    C: np.ndarray, L: np.ndarray, k: np.ndarray, phi: np.ndarray,
+    X: np.ndarray, X0: np.ndarray, block_id: np.ndarray, rho_g: np.ndarray,
+    beta_init: np.ndarray,
+    offset_dg: np.ndarray | None = None,
+    weights_dg: np.ndarray | None = None,
+    max_iter: int = 25,
+):
+    """Exact O(G * D * p^2) Fuller-Battese whitened exchangeable GLS IRLS with Firth leverage bias guard.
+
+    For each block b of size m_b, applies R_b(rho_g)^{-1/2} v = (v - theta_{b,g} mean_b(v)) / sqrt(1 - rho_g)
+    to both X_w = sqrt(w) X and the standardized working score z_w, smoothly unifying rho=0 (independence)
+    and rho->1 (within-block fixed-effect Schur) with optimal unbalanced-block GLS weighting.
+    """
+    Da, Ge = C.shape
+    p = X.shape[1]
+    p0 = X0.shape[1]
+    q = p - p0
+    Xs, _, R_mat = _orthonormalize_design(X, X0)
+    R_inv = np.linalg.solve(R_mat, np.eye(p, dtype=np.float64))
+
+    uniq_b, inv_b = np.unique(block_id, return_inverse=True)
+    B = len(uniq_b)
+    m_b = np.maximum(np.bincount(inv_b, minlength=B).astype(np.float64), 1.0)
+    B_ind = np.zeros((B, Da), dtype=np.float64)
+    B_ind[inv_b, np.arange(Da)] = 1.0
+    B_mean = B_ind / m_b[:, None]  # (B, Da)
+
+    log_L = np.log(np.maximum(L, 1e-12))[:, None]
+    beta_out = np.empty((p, Ge), dtype=np.float64)
+    mu_out = np.empty((Da, Ge), dtype=np.float64)
+    w_out = np.empty((Da, Ge), dtype=np.float64)
+    h_out = np.empty((Da, Ge), dtype=np.float64)
+    finv_out = np.empty((Ge, p, p), dtype=np.float64)
+    s2_wh_out = np.empty(Ge, dtype=np.float64)
+    delta_D_out = np.empty(Ge, dtype=np.float64)
+    conv_out = np.empty(Ge, dtype=bool)
+    nu_ind = max(float(Da - p), 1.0)
+
+    blk = 1024
+    for s in range(0, Ge, blk):
+        e = min(Ge, s + blk)
+        gc = e - s
+        Cc = C[:, s:e]
+        phic = phi[:, s:e]
+        off_c = 0.0 if offset_dg is None else offset_dg[:, s:e]
+        ow_c = 1.0 if weights_dg is None else np.maximum(weights_dg[:, s:e], 0.0)
+        rc = np.clip(rho_g[s:e], 0.0, 0.95)
+        sc = 1.0 / np.sqrt(1.0 - rc)  # (gc,)
+        th = 1.0 - np.sqrt((1.0 - rc[None, :]) / (1.0 + (m_b[:, None] - 1.0) * rc[None, :]))  # (B, gc)
+        th_d = th[inv_b]  # (Da, gc)
+
+        beta = R_mat @ beta_init[:, s:e]
+        conv = np.zeros(gc, dtype=bool)
+        for _ in range(max_iter):
+            eta = np.clip(log_L + off_c + Xs @ beta, -25.0, 25.0)
+            mu = np.exp(eta)
+            denom = np.maximum(k[:, None] + phic * mu, 1e-12)
+            w = ow_c * (mu / denom)
+            sw = np.sqrt(np.maximum(w, 0.0))
+
+            # Whiten X_w (Da, gc, p) via Fuller-Battese mean subtraction
+            Xw = Xs[:, None, :] * sw[:, :, None]  # (Da, gc, p)
+            Xw_bm = np.einsum("bd,dgi->bgi", B_mean, Xw, optimize=True)
+            X_wh = sc[None, :, None] * (Xw - th_d[:, :, None] * Xw_bm[inv_b])
+
+            F_gls = np.einsum("dgi,dgj->gij", X_wh, X_wh, optimize=True)
+            tr_f = np.maximum(1e-12 * np.trace(F_gls, axis1=1, axis2=2) / p, 1e-15)
+            F_gls[:, np.arange(p), np.arange(p)] += tr_f[:, None]
+            Finv = np.linalg.inv(F_gls)
+            h_gls = np.clip(np.einsum("dgi,gij,dgj->dg", X_wh, Finv, X_wh, optimize=True), 0.0, 0.999)
+
+            # Firth-adjusted standardized working score -> whiten via R(rho_g)^{-1/2}
+            sc_d = ow_c * ((Cc - mu) / denom) + 0.5 * h_gls * (k[:, None] / denom)
+            z_w = np.where(sw > 1e-15, sc_d / np.maximum(sw, 1e-15), 0.0)
+            z_bm = B_mean @ z_w
+            z_wh = sc[None, :] * (z_w - th_d * z_bm[inv_b])
+
+            grad = np.einsum("dgi,dg->ig", X_wh, z_wh, optimize=True)
+            step = np.einsum("gij,jg->ig", Finv, grad, optimize=True)
+            ms = np.max(np.abs(step), axis=0, keepdims=True)
+            damp = np.where(ms > 2.0, 2.0 / np.maximum(ms, 1e-12), 1.0)
+            upd = step * damp
+            beta = beta + upd
+            conv = np.max(np.abs(upd), axis=0) < 1e-9
+            if bool(np.all(conv)):
+                break
+
+        # Final quantities at converged beta
+        eta = np.clip(log_L + off_c + Xs @ beta, -25.0, 25.0)
+        mu = np.exp(eta)
+        denom = np.maximum(k[:, None] + phic * mu, 1e-12)
+        w = ow_c * (mu / denom)
+        sw = np.sqrt(np.maximum(w, 0.0))
+        Xw = Xs[:, None, :] * sw[:, :, None]
+        Xw_bm = np.einsum("bd,dgi->bgi", B_mean, Xw, optimize=True)
+        X_wh = sc[None, :, None] * (Xw - th_d[:, :, None] * Xw_bm[inv_b])
+        F_gls = np.einsum("dgi,dgj->gij", X_wh, X_wh, optimize=True)
+        tr_f = np.maximum(1e-12 * np.trace(F_gls, axis1=1, axis2=2) / p, 1e-15)
+        F_gls[:, np.arange(p), np.arange(p)] += tr_f[:, None]
+        Finv = np.linalg.inv(F_gls)
+        h_gls = np.clip(np.einsum("dgi,gij,dgj->dg", X_wh, Finv, X_wh, optimize=True), 0.0, 0.999)
+
+        # Whitened Pearson residual sum of squares (E[r_wh^2] = s2 * (Da - p))
+        r_std = np.sqrt(ow_c) * (Cc - mu) / np.sqrt(np.maximum(mu * denom, 1e-12))
+        r_bm = B_mean @ r_std
+        r_wh = sc[None, :] * (r_std - th_d * r_bm[inv_b])
+        if weights_dg is not None:
+            n_pos = np.maximum(np.sum(ow_c > 0.0, axis=0) - p, 1.0)
+        else:
+            n_pos = nu_ind
+        s2_wh = np.sum(r_wh * r_wh, axis=0) / n_pos
+
+        beta_orig = R_inv @ beta
+        finv_orig = _backtransform_cov(R_inv, Finv)
+        bc = beta_orig[p0:, :]  # (q, gc)
+        fcc = finv_orig[:, p0:, p0:]  # (gc, q, q)
+        if q == 1:
+            dd = (bc[0] ** 2) / np.maximum(fcc[:, 0, 0], 1e-30)
+        else:
+            dd = np.empty(gc, dtype=np.float64)
+            eye_q = 1e-12 * np.eye(q)
+            for gi in range(gc):
+                dd[gi] = float(bc[:, gi] @ np.linalg.solve(fcc[gi] + eye_q, bc[:, gi]))
+
+        beta_out[:, s:e] = beta_orig
+        mu_out[:, s:e] = mu
+        w_out[:, s:e] = w
+        h_out[:, s:e] = h_gls
+        finv_out[s:e] = finv_orig
+        s2_wh_out[s:e] = np.maximum(s2_wh, 0.0)
+        delta_D_out[s:e] = np.maximum(dd, 0.0)
+        conv_out[s:e] = conv
+
+    return {
+        "beta": beta_out, "mu": mu_out, "w": w_out, "h": h_out,
+        "Finv": finv_out, "s2_wh": s2_wh_out, "delta_D": delta_D_out,
+        "converged": conv_out,
+    }
 
 
 def fit_isocline_atom(
@@ -1163,6 +1376,9 @@ def fit_isocline_atom(
     run_shrink: bool = True,
     warn_low_df: bool = False,
     backend: str = "auto",
+    return_influence: bool = False,
+    cluster_id: np.ndarray | None = None,
+    n_clusters: int | None = None,
 ):
     """Unified donor-level Full-p Heinze-Schemper Firth QLF + Block-Schur/Random-Intercept + Log-Expander Pairwise-Hodge + Continuous EB."""
     D, G = C_dg.shape
@@ -1305,20 +1521,47 @@ def fit_isocline_atom(
     p0_eff = X0_blk.shape[1] if block_mode == "fixed_schur" else p0
     bid_active_fixed = bid_a if block_mode == "fixed_schur" else None
 
+    # Exact Fuller-Battese whitened exchangeable GLS when block_mode == "random_intercept"
+    use_re_gls = False
+    re_rho_g = None
+    re_df_ratio = np.ones(Ge, dtype=np.float64)
+    block_icc = 0.0
+    s2_wh_gls = None
+    if block_mode == "random_intercept":
+        res_std_0 = (Ca - mu_full) / np.sqrt(np.maximum(mu_full * (ka[:, None] + phia * mu_full), 1e-12))
+        _, _, re_df_ratio, block_icc, _, re_rho_g = _estimate_block_random_intercept_var_infl(
+            res_std_0, w_full, Xa, Finv_full, bid_a, p0,
+        )
+        # Always run Fuller-Battese GLS in random_intercept mode (smoothly reduces to independence at rho=0)
+        use_re_gls = True
+        for _re_it in range(2):
+            gls = _solve_random_intercept_gls(
+                Ca, La, ka, phia, Xa, X0a, bid_a, re_rho_g, beta_full,
+                offset_dg=off_a, weights_dg=wt_a, max_iter=25,
+            )
+            beta_full, mu_full, w_full, h_full = gls["beta"], gls["mu"], gls["w"], gls["h"]
+            Finv_full, s2_wh_gls, delta_D, conv_e = gls["Finv"], gls["s2_wh"], gls["delta_D"], gls["converged"]
+            if _re_it == 0:
+                res_std_u = (Ca - mu_full) / np.sqrt(np.maximum(mu_full * (ka[:, None] + phia * mu_full), 1e-12))
+                _, _, re_df_ratio, block_icc, _, re_rho_g = _estimate_block_random_intercept_var_infl(
+                    res_std_u, w_full, Xa, Finv_full, bid_a, p0,
+                )
+
     res_work = (Ca - mu_full) / np.maximum(mu_full, 1e-12)
-    kappa4_donor, geff_ratio = signal_free_kurtosis_and_geff(res_work, w_full, X_active_des, block_id=bid_active_fixed)
+    kappa4_donor, geff_ratio = signal_free_kurtosis_and_geff(
+        res_work, w_full, X_active_des,
+        block_id=bid_active_fixed,
+        white_block_id=(bid_a if use_re_gls else None),
+        white_rho=(re_rho_g if use_re_gls else None),
+    )
     v_donor_temp = v_donor / max(geff_ratio, 1e-4)
 
     # Stage B Compositional Refinement across all q >= 1 contrast columns
-    # Scale Stage B sampling SE by the actual model contrast variance factor (exchangeable RE inflation when blocked)
     extra_var_contrast = np.zeros(q, dtype=np.float64)
     if gamma_override is None:
-        if block_mode == "random_intercept":
-            res_std_0 = (Ca - mu_full) / np.sqrt(np.maximum(mu_full * (ka[:, None] + phia * mu_full), 1e-12))
-            re_var_infl_0, s2_bc_0, _, _, _ = _estimate_block_random_intercept_var_infl(
-                res_std_0, w_full, Xa, Finv_full, bid_a, p0,
-            )
-            se_var_scale_0 = re_var_infl_0 * s2_bc_0
+        if use_re_gls:
+            # Finv_full is already whitened GLS covariance; scale by global median residual dispersion
+            se_var_scale_0 = np.full(Ge, max(float(np.nanmedian(s2_wh_gls)), 1e-4), dtype=np.float64)
         else:
             se_var_scale_0 = np.ones(Ge, dtype=np.float64)
 
@@ -1343,17 +1586,38 @@ def fit_isocline_atom(
             gamma_d = gamma_d_new
             eff_L = np.maximum(L_d * np.exp(gamma_d), 1e-12)
             La = eff_L[active]
-            firth = _fit_qlf(La)
-            beta_full, mu_full, w_full, h_full = firth["beta"], firth["mu"], firth["w"], firth["h"]
-            Finv_full, dev_full, delta_D, conv_e = firth["Finv"], firth["dev"], firth["delta_D"], firth["converged"]
+            if use_re_gls:
+                gls = _solve_random_intercept_gls(
+                    Ca, La, ka, phia, Xa, X0a, bid_a, re_rho_g, beta_full,
+                    offset_dg=off_a, weights_dg=wt_a, max_iter=25,
+                )
+                beta_full, mu_full, w_full, h_full = gls["beta"], gls["mu"], gls["w"], gls["h"]
+                Finv_full, s2_wh_gls, delta_D, conv_e = gls["Finv"], gls["s2_wh"], gls["delta_D"], gls["converged"]
+                res_std_u = (Ca - mu_full) / np.sqrt(np.maximum(mu_full * (ka[:, None] + phia * mu_full), 1e-12))
+                _, _, re_df_ratio, block_icc, _, re_rho_g = _estimate_block_random_intercept_var_infl(
+                    res_std_u, w_full, Xa, Finv_full, bid_a, p0,
+                )
+            else:
+                firth = _fit_qlf(La)
+                beta_full, mu_full, w_full, h_full = firth["beta"], firth["mu"], firth["w"], firth["h"]
+                Finv_full, dev_full, delta_D, conv_e = firth["Finv"], firth["dev"], firth["delta_D"], firth["converged"]
             res_work = (Ca - mu_full) / np.maximum(mu_full, 1e-12)
-            kappa4_donor, geff_ratio = signal_free_kurtosis_and_geff(res_work, w_full, X_active_des, block_id=bid_active_fixed)
+            kappa4_donor, geff_ratio = signal_free_kurtosis_and_geff(
+                res_work, w_full, X_active_des,
+                block_id=bid_active_fixed,
+                white_block_id=(bid_a if use_re_gls else None),
+                white_rho=(re_rho_g if use_re_gls else None),
+            )
             v_donor_temp = v_donor / max(geff_ratio, 1e-4)
 
-    e_d, v_d = expected_deviance_moments(mu_full, ka, phia, backend=backend)
+    if wt_a is not None:
+        # Under precision weights Var(C) = (sigma^2 / w)(k*mu + phi*mu^2), exact scaled NB has k_eff=k/w, phi_eff=phi/w
+        wt_safe = np.where(wt_a > 0.0, wt_a, 1.0)
+        e_d, v_d = expected_deviance_moments(mu_full * wt_safe, ka, phia / wt_safe, backend=backend)
+    else:
+        e_d, v_d = expected_deviance_moments(mu_full, ka, phia, backend=backend)
     one_m_h = np.maximum(1.0 - h_full, 1e-4)
     if wt_a is not None:
-        # Under precision weights Var(C) = (sigma^2 / w) V(mu), E[w * D] = sigma^2 * (1 - h) * e_d for w > 0!
         w_pres = (wt_a > 0.0).astype(np.float64)
         denom_e = np.sum(w_pres * one_m_h * e_d, axis=0)
         denom_v = np.sum(w_pres * (one_m_h ** 2) * v_d, axis=0)
@@ -1362,21 +1626,14 @@ def fit_isocline_atom(
         denom_v = np.sum((one_m_h ** 2) * v_d, axis=0)
 
     nu_resid = max(float(Da - p_eff_resid), 1.0)
-    s2_raw = np.sum(dev_full, axis=0) / np.maximum(denom_e, 1e-6)
     df_count = np.minimum(2.0 * (denom_e ** 2) / np.maximum(denom_v, 1e-6), nu_resid)
     df_eff = np.maximum(df_count / (1.0 + 0.5 * kappa4_donor), 0.5)
 
-    # Random-intercept variance inflation, residual-bias correction, and donor-bounded effective df
-    re_var_infl = np.ones(Ge, dtype=np.float64)
-    block_icc = 0.0
-    df_between_re = None
-    if block_mode == "random_intercept":
-        res_std = (Ca - mu_full) / np.sqrt(np.maximum(mu_full * (ka[:, None] + phia * mu_full), 1e-12))
-        re_var_infl, s2_bias_corr, df_ratio_re, block_icc, df_between_re = _estimate_block_random_intercept_var_infl(
-            res_std, w_full, Xa, Finv_full, bid_a, p0,
-        )
-        s2_raw = s2_raw * s2_bias_corr
-        df_eff = np.maximum(df_eff * df_ratio_re, 0.5)
+    if use_re_gls:
+        s2_raw = s2_wh_gls
+        df_eff = np.maximum(df_eff * re_df_ratio, 0.5)
+    else:
+        s2_raw = np.sum(dev_full, axis=0) / np.maximum(denom_e, 1e-6)
 
     log_mean = np.log1p(np.mean(Ca / La[:, None], axis=0) * np.median(La))
     mean_mu_eff = np.mean(mu_full / np.maximum(ka[:, None], 1e-12), axis=0)
@@ -1384,7 +1641,7 @@ def fit_isocline_atom(
     eb = smyth_phipson_eb(
         s2_raw, df_eff, log_mean=log_mean, mean_mu_eff=mean_mu_eff, df_info_frac=df_info_frac, robust=True,
     )
-    s2_post = eb["s2_post"] * re_var_infl
+    s2_post = eb["s2_post"]
     df_total = eb["df_total"]
 
     beta_c = beta_full[p0_eff:, :]
@@ -1392,7 +1649,21 @@ def fit_isocline_atom(
 
     # Exact O(G * D * q^2) gauge variance contraction (zero D x D Sigma!)
     v_act = v_donor_temp[active]
-    V_gauge = _contract_gauge_variance_od(Finv_full[:, p0_eff:, :], X_active_des, w_full, v_act, block_id=bid_active_fixed)
+    need_A = bool(np.any(v_act > 0)) or return_influence
+    A_inf = _score_influence_matrix(
+        Finv_full[:, p0_eff:, :], X_active_des, w_full,
+        block_id=bid_active_fixed,
+        re_block_id=(bid_a if use_re_gls else None),
+        re_rho_g=(re_rho_g if use_re_gls else None),
+    ) if need_A else None
+    V_gauge = _contract_gauge_variance_od(
+        Finv_full[:, p0_eff:, :], X_active_des, w_full, v_act,
+        block_id=bid_active_fixed,
+        re_block_id=(bid_a if use_re_gls else None),
+        re_rho_g=(re_rho_g if use_re_gls else None),
+        A_pre=A_inf,
+    )
+
     if np.any(extra_var_contrast > 0.0):
         V_gauge = V_gauge.copy()
         for j in range(q):
@@ -1435,14 +1706,51 @@ def fit_isocline_atom(
     out_stat[expr_idx] = F_stat; out_p[expr_idx] = pvals_e; out_df[expr_idx] = df_total; out_lfsr[expr_idx] = lfsr_e
     out_tested[expr_idx] = True; out_conv[expr_idx] = conv_e
 
-    return {
+    res_out = {
         "log2fc": out_lfc, "log2fc_shrunk": out_lfc_s, "se": out_se,
         "stat": out_stat, "pval": out_p, "df_total": out_df, "lfsr": out_lfsr,
         "tested": out_tested, "converged": out_conv,
-        "gamma": gamma_d, "v_donor": v_donor_temp, "d0_global": eb["d0_global"],
-        "kappa4_donor": kappa4_donor, "geff_ratio": geff_ratio,
+        "gamma": gamma_d, "v_donor": v_donor_temp, "tau2_trend": tau2_trend,
+        "d0_global": eb["d0_global"], "kappa4_donor": kappa4_donor, "geff_ratio": geff_ratio,
         "block_mode": block_mode, "block_icc": block_icc,
     }
+    if return_influence:
+        scale_c = (1.0 / np.log(2.0)) if q == 1 else 1.0
+        beta_c_full = np.zeros((q, G), dtype=np.float64)
+        beta_c_full[:, expr_idx] = beta_c * scale_c
+        res_out["beta_c"] = beta_c_full
+        v_pr = np.zeros(G, dtype=np.float64)
+        v_gg = np.zeros(G, dtype=np.float64)
+        if q == 1:
+            v_pr[expr_idx] = np.maximum(s2_post * Finv_cc[:, 0, 0], 1e-30) * (scale_c ** 2)
+            v_gg[expr_idx] = np.maximum(V_gauge[:, 0, 0], 0.0) * (scale_c ** 2)
+        else:
+            v_pr[expr_idx] = np.maximum(s2_post * np.trace(Finv_cc, axis1=1, axis2=2) / q, 1e-30)
+            v_gg[expr_idx] = np.maximum(np.trace(V_gauge, axis1=1, axis2=2) / q, 0.0)
+        res_out["v_prior_c"] = v_pr
+        res_out["v_gauge_c"] = v_gg
+        v_pr_eff = v_pr.copy()
+        if A_inf is not None:
+            # Exact leverage-adjusted expected sum_d psi_d^2 under independence: s2 * sum_d A^2 * (1 - h_d) / w_d
+            omh_w = np.maximum(1.0 - h_full.T, 0.0) / np.maximum(w_full.T, 1e-30)  # (Ge, Da)
+
+            if q == 1:
+                v_pe = np.sum((A_inf[:, 0, :] ** 2) * omh_w, axis=1)
+            else:
+                v_pe = np.sum((A_inf ** 2) * omh_w[:, None, :], axis=(1, 2)) / float(q)
+            v_pr_eff[expr_idx] = np.maximum(s2_post * v_pe, 0.0) * (scale_c ** 2)
+        res_out["v_prior_eff_c"] = v_pr_eff
+        if A_inf is not None:
+            cl_a = np.where(active)[0] if cluster_id is None else cluster_id[active]
+            Bc = D if n_clusters is None else int(n_clusters)
+            B_cl_sp = sp.csr_matrix((np.ones(Da, dtype=np.float64), (cl_a, np.arange(Da))), shape=(Bc, Da))
+            infl_full = np.zeros((q, Bc, G), dtype=np.float64)
+            u_t = res_work.T * scale_c  # (Ge, Da)
+            for i in range(q):
+                psi_obs = (A_inf[:, i, :] * u_t).T  # (Da, Ge)
+                infl_full[i][:, expr_idx] = B_cl_sp @ psi_obs
+            res_out["infl_cl"] = infl_full
+    return res_out
 
 
 def fit_paired_isocline_atom(
@@ -1577,3 +1885,292 @@ def fit_paired_isocline_atom(
     out_p[expr_idx] = pvals_e
     out_s[expr_idx] = F_stat
     return {"pval": out_p, "stat": out_s}
+
+def fit_joint_stratum_global(
+    val_k: np.ndarray,
+    st_all: dict,
+    gamma_k: np.ndarray,
+    v_donor_k: np.ndarray,
+    tau2_k: np.ndarray,
+    X: np.ndarray,
+    X0: np.ndarray,
+    X1: np.ndarray,
+    block_id: np.ndarray | None = None,
+    block_mode_stratum: str = "none",
+    offset_dg: np.ndarray | None = None,
+    weights_dg: np.ndarray | None = None,
+    lfc_threshold: float = 0.0,
+    run_shrink: bool = True,
+    kappa4_prior: float = 0.0,
+    geff_prior: float = 1.0,
+    backend: str = "auto",
+):
+    """Joint stratum-blocked Firth QLF over native unpooled (k, d) counts with cluster-robust EB variance.
+
+    Eliminates synthetic direct-standardized count pooling (zero missing-stratum substitution bias,
+    zero harmonic-mean pi_k collapse, exact per-stratum/per-gene count physics).
+    Supports unpaired, fixed-effect paired/blocked (block=(k, block_id)), and random-intercept designs
+    by clustering observation-level influence across strata by donor (or block_id when blocked).
+    """
+    C_kdg = st_all["C"]
+    L_kd = st_all["L"]
+    rho_kd = st_all["rho"]
+    psi_kg = st_all["psi_cell"]
+    K_tot, D, G = C_kdg.shape
+    p, p0, q = X.shape[1], X0.shape[1], X1.shape[1]
+    Kv = len(val_k)
+
+    # Collect all active (stratum, donor) entries in val_k
+    k_list, d_list = [], []
+    for ik, k in enumerate(val_k):
+        act_d = np.where(L_kd[k] > 0)[0]
+        if len(act_d) > 0:
+            k_list.append(np.full(len(act_d), ik, dtype=np.int64))
+            d_list.append(act_d.astype(np.int64))
+    if not k_list:
+        return None
+    ik_obs = np.concatenate(k_list)
+    k_obs = val_k[ik_obs]
+    d_obs = np.concatenate(d_list)
+    N_obs = len(d_obs)
+
+    # Block intercepts: (k, block_id) for within-block fixed-Schur designs; k (stratum) otherwise
+    use_paired_blk = (block_id is not None) and (block_mode_stratum == "fixed_schur")
+    if use_paired_blk:
+        b_vals = block_id[d_obs].astype(np.int64)
+        B_orig = int(np.max(block_id)) + 1
+        raw_blk = ik_obs * B_orig + b_vals
+    else:
+        raw_blk = ik_obs
+    _, blk_obs = np.unique(raw_blk, return_inverse=True)
+    blk_obs = blk_obs.astype(np.int32)
+    B_act = int(np.max(blk_obs)) + 1
+
+    # Cluster ID for cross-stratum within-donor / within-block correlation
+    raw_cl = block_id[d_obs] if block_id is not None else d_obs
+    uniq_cl, cl_obs = np.unique(raw_cl, return_inverse=True)
+    B_cl = len(uniq_cl)
+
+    # Extract within-block design columns (orthogonal to block intercepts)
+    Xs_raw = X[d_obs]
+    X1_bc = Xs_raw[:, p0:].copy()
+    X0_bc = Xs_raw[:, :p0].copy()
+    B_cnt = np.maximum(np.bincount(blk_obs, minlength=B_act).astype(np.float64), 1.0)
+    if p0 > 0:
+        x0_bm = np.zeros((B_act, p0), dtype=np.float64)
+        np.add.at(x0_bm, blk_obs, X0_bc)
+        X0_bc -= (x0_bm / B_cnt[:, None])[blk_obs]
+        u0, s0, _ = np.linalg.svd(X0_bc, full_matrices=False)
+        r0_blk = int(np.sum(s0 > 1e-8 * max(float(s0[0]) if len(s0) else 0.0, 1e-12)))
+        X0_blk = u0[:, :r0_blk] * np.sqrt(float(N_obs)) if r0_blk > 0 else np.empty((N_obs, 0), dtype=np.float64)
+    else:
+        r0_blk = 0
+        X0_blk = np.empty((N_obs, 0), dtype=np.float64)
+    x1_bm = np.zeros((B_act, q), dtype=np.float64)
+    np.add.at(x1_bm, blk_obs, X1_bc)
+    X1_bc -= (x1_bm / B_cnt[:, None])[blk_obs]
+    X1_orth = X1_bc - (u0[:, :r0_blk] @ (u0[:, :r0_blk].T @ X1_bc) if r0_blk > 0 else 0.0)
+    s1_orth = np.linalg.svd(X1_orth, compute_uv=False)
+    if int(np.sum(s1_orth > 1e-8 * max(float(np.linalg.norm(X1_bc)), 1e-12))) < q:
+        return None
+    X_blk_full = np.hstack([X0_blk, X1_bc]) if r0_blk > 0 else X1_bc.copy()
+    p_blk = X_blk_full.shape[1]
+    if (N_obs - B_act - p_blk) < 1 or B_cl <= p_blk:
+        return None
+
+    # Effective cluster-level parameter count for finite-cluster sandwich correction & df
+    if use_paired_blk:
+        p_cl = p_blk
+    else:
+        # Include 1 intercept degree of freedom absorbed by stratum means across clusters
+        uniq_d_first = np.full(B_cl, -1, dtype=np.int64)
+        uniq_d_first[cl_obs] = d_obs
+        X_cl = X[uniq_d_first]
+        p_cl = min(int(np.linalg.matrix_rank(X_cl)), B_cl - 1) if block_id is None else min(p, B_cl - 1)
+    df_cl = max(float(B_cl - p_cl), 1.0)
+
+    L_s = np.maximum(L_kd[k_obs, d_obs] * np.exp(gamma_k[ik_obs, d_obs]), 1e-12)
+    k_s = np.ones(N_obs, dtype=np.float64)
+    rho_s = rho_kd[k_obs, d_obs]
+    v_donor_s = v_donor_k[ik_obs, d_obs]
+
+    tot_g = C_kdg[val_k].sum(axis=(0, 1))
+    expr_idx = np.where(tot_g > 0)[0]
+    Ge = len(expr_idx)
+    if Ge == 0:
+        return None
+
+    # Precompute sparse cluster & stratum indicator matrices
+    B_cl_sp = sp.csr_matrix((np.ones(N_obs, dtype=np.float64), (cl_obs, np.arange(N_obs))), shape=(B_cl, N_obs))
+    B_blk_sp = sp.csr_matrix((np.ones(N_obs, dtype=np.float64), (blk_obs, np.arange(N_obs))), shape=(B_act, N_obs))
+    B_blk_T = B_blk_sp.T
+    B_str_sp = sp.csr_matrix((np.ones(N_obs, dtype=np.float64), (ik_obs, np.arange(N_obs))), shape=(Kv, N_obs))
+    B_str_cnt = np.maximum(np.bincount(ik_obs, minlength=Kv).astype(np.float64), 1.0)
+    B_str_T = B_str_sp.T
+
+    beta_c_all = np.empty((q, Ge), dtype=np.float64)
+    finv_cc_all = np.empty((Ge, q, q), dtype=np.float64)
+    delta_D_all = np.empty(Ge, dtype=np.float64)
+    conv_all = np.empty(Ge, dtype=bool)
+    s2_clus_all = np.empty(Ge, dtype=np.float64)
+    V_gauge_all = np.zeros((Ge, q, q), dtype=np.float64)
+    df_count_all = np.empty(Ge, dtype=np.float64)
+    mean_mu_all = np.empty(Ge, dtype=np.float64)
+    log_mean_all = np.empty(Ge, dtype=np.float64)
+
+    # Chunk over genes to bound peak memory even when N_obs = K * D is large (e.g., 18,000 x 30,000)
+    blk_g = max(256, min(2048, 12_000_000 // max(N_obs, 1)))
+    eye_q = 1e-12 * np.eye(q)
+    for s in range(0, Ge, blk_g):
+        e = min(Ge, s + blk_g)
+        gc = e - s
+        g_idx = expr_idx[s:e]
+
+        Cs = np.empty((N_obs, gc), dtype=np.float64)
+        phis = np.empty((N_obs, gc), dtype=np.float64)
+        offs = offset_dg[np.ix_(d_obs, g_idx)] if offset_dg is not None else None
+        for ik, k in enumerate(val_k):
+            mk = (ik_obs == ik)
+            if not np.any(mk):
+                continue
+            ds = d_obs[mk]
+            Cs[mk] = C_kdg[k][np.ix_(ds, g_idx)]
+            phis[mk] = tau2_k[ik, g_idx][None, :] + rho_kd[k, ds][:, None] * psi_kg[k, g_idx][None, :]
+
+        wts = None
+        if weights_dg is not None:
+            wr = np.maximum(weights_dg[np.ix_(d_obs, g_idx)], 0.0)
+            pcnt = np.maximum(np.sum(wr > 0.0, axis=0), 1.0)
+            wm = np.sum(wr, axis=0) / pcnt
+            wts = np.where(wm[None, :] > 1e-30, wr / np.maximum(wm[None, :], 1e-30), 1.0)
+
+        pf = solve_block_firth_qlf(
+            Cs, L_s, k_s, phis, X_blk_full, X0_blk, blk_obs,
+            max_iter=25, offset_dg=offs, weights_dg=wts, backend=backend,
+        )
+        bc = pf["beta"][r0_blk:, :]
+        fc = pf["Finv"][:, r0_blk:, :]
+        fcc = pf["Finv"][:, r0_blk:, r0_blk:]
+        mu_c = pf["mu"]
+        w_c = pf["w"]
+        h_c = pf["h"]
+
+        # Exact Schur-complement observation influence A (gc, q, N_obs)
+        A_b = np.maximum(B_blk_sp @ w_c, 1e-15)  # (B_act, gc)
+        A = (fc @ X_blk_full.T) * w_c.T[:, None, :]
+        for j in range(q):
+            bsum = A[:, j, :] @ B_blk_T  # (gc, B_act)
+            A[:, j, :] -= (bsum / A_b.T)[:, blk_obs] * w_c.T
+
+        # Donor/block-clustered sandwich variance across strata normalized by exact leverage-adjusted
+        # independence expectation E[sum_b psi_b^2 | s2=1, R=I] = sum_i A_i A_i^T (1 - h_i) / w_i
+        u_res = (Cs - mu_c) / np.maximum(mu_c, 1e-12)
+        omh_w = np.maximum(1.0 - h_c.T, 0.0) / np.maximum(w_c.T, 1e-30)  # (gc, N_obs)
+
+        if q == 1:
+            psi_obs = (A[:, 0, :] * u_res.T).T  # (N_obs, gc)
+            psi_cl = B_cl_sp @ psi_obs          # (B_cl, gc)
+            v_clus = np.sum(psi_cl * psi_cl, axis=0)
+            v_exp = np.sum((A[:, 0, :] ** 2) * omh_w, axis=1)
+            s2_clus_all[s:e] = np.where(v_exp > 1e-12 * np.maximum(fcc[:, 0, 0], 1e-30), v_clus / np.maximum(v_exp, 1e-30), np.nan)
+        else:
+            psi_cl_all = np.empty((gc, q, B_cl), dtype=np.float64)
+            for j in range(q):
+                psi_cl_all[:, j, :] = (B_cl_sp @ (A[:, j, :] * u_res.T).T).T
+            V_cl = np.einsum("gib,gjb->gij", psi_cl_all, psi_cl_all, optimize=True)
+            V_exp = np.einsum("gid,gjd,gd->gij", A, A, omh_w, optimize=True)
+            for gi in range(gc):
+                tr_e = float(np.trace(V_exp[gi]))
+                if tr_e > 1e-12 * max(float(np.trace(fcc[gi])), 1e-30):
+                    s2_clus_all[s + gi] = max(float(np.trace(np.linalg.solve(V_exp[gi] + eye_q, V_cl[gi]))), 0.0) / float(q)
+                else:
+                    s2_clus_all[s + gi] = np.nan
+
+        # Within-stratum gauge variance (centered per stratum since each stratum gamma_k is zero-mean)
+        if np.any(v_donor_s > 0):
+            A_sc = A.copy()
+            for j in range(q):
+                ssum = A[:, j, :] @ B_str_T  # (gc, Kv)
+                A_sc[:, j, :] -= (ssum / B_str_cnt[None, :])[:, ik_obs]
+            if q == 1:
+                V_gauge_all[s:e, 0, 0] += np.sum((A_sc[:, 0, :] ** 2) * v_donor_s[None, :], axis=1)
+            else:
+                V_gauge_all[s:e] += np.einsum("gid,gjd->gij", A_sc * v_donor_s[None, None, :], A_sc, optimize=True)
+
+        # Effective count-level df & mean expression (over active positive strata)
+        if wts is not None:
+            wt_safe = np.where(wts > 0.0, wts, 1.0)
+            ed, vd = expected_deviance_moments(mu_c * wt_safe, k_s, phis / wt_safe, backend=backend)
+            wp = (wts > 0.0).astype(np.float64)
+            omh = wp * np.maximum(1.0 - h_c, 1e-4)
+        else:
+            ed, vd = expected_deviance_moments(mu_c, k_s, phis, backend=backend)
+            omh = np.maximum(1.0 - h_c, 1e-4)
+        de = np.sum(omh * ed, axis=0)
+        dv = np.sum((omh ** 2) * vd, axis=0)
+        df_count_all[s:e] = np.minimum(2.0 * (de ** 2) / np.maximum(dv, 1e-6), df_cl)
+
+        nz_c = np.maximum(np.sum(Cs > 0, axis=0), 1.0)
+        mean_mu_all[s:e] = np.sum(Cs, axis=0) / nz_c
+        log_mean_all[s:e] = np.log1p(np.sum(Cs, axis=0) / max(float(B_cl), 1.0))
+
+        beta_c_all[:, s:e] = bc
+        finv_cc_all[s:e] = fcc
+        delta_D_all[s:e] = pf["delta_D"]
+        conv_all[s:e] = pf["converged"]
+
+    # Empirical-Bayes moderation of donor-clustered variance ratios (robust=True protects against 1-donor outliers)
+    df_eff = np.maximum(df_count_all / (1.0 + 0.5 * max(float(kappa4_prior), 0.0)), 0.5)
+    eb = smyth_phipson_eb(
+        s2_clus_all, df_eff, log_mean=log_mean_all, mean_mu_eff=mean_mu_all,
+        df_info_frac=np.clip(df_count_all / df_cl, 0.0, 1.0), robust=True,
+    )
+    s2_post = eb["s2_post"]
+    df_total = eb["df_total"]
+
+    gauge_infl = _invariant_gauge_inflation(s2_post, finv_cc_all, V_gauge_all)
+    F_stat = (delta_D_all / q) / np.maximum(s2_post * gauge_infl, 1e-12)
+
+    lfc_e = np.zeros(Ge)
+    se_e = np.full(Ge, np.nan)
+    lfc_s_e = np.full(Ge, np.nan)
+    lfsr_e = np.full(Ge, np.nan)
+    if q == 1:
+        inv_ln2 = 1.0 / np.log(2.0)
+        lfc_e = beta_c_all[0] * inv_ln2
+        se_e = np.sqrt(np.maximum(s2_post * finv_cc_all[:, 0, 0] + V_gauge_all[:, 0, 0], 1e-30)) * inv_ln2
+        if lfc_threshold > 0.0:
+            abs_lfc = np.abs(lfc_e)
+            t_hi = (abs_lfc - lfc_threshold) / np.maximum(se_e, 1e-12)
+            t_lo = (abs_lfc + lfc_threshold) / np.maximum(se_e, 1e-12)
+            pvals_e = np.clip(stats.t.sf(t_hi, df_total) + stats.t.sf(t_lo, df_total), 0.0, 1.0)
+            F_stat = (np.maximum(abs_lfc - lfc_threshold, 0.0) / np.maximum(se_e, 1e-12)) ** 2
+        else:
+            pvals_e = np.clip(np.nan_to_num(stats.f.sf(np.maximum(F_stat, 0.0), q, df_total), nan=1.0), 0.0, 1.0)
+        if run_shrink:
+            lfc_s_e, _, lfsr_e = asymmetric_ash_shrink(lfc_e, se_e, df_total)
+        else:
+            lfc_s_e = lfc_e.copy()
+    else:
+        lfc_e = np.full(Ge, np.nan)
+        pvals_e = np.clip(np.nan_to_num(stats.f.sf(np.maximum(F_stat, 0.0), q, df_total), nan=1.0), 0.0, 1.0)
+
+    out_lfc = np.zeros(G) if q == 1 else np.full(G, np.nan)
+    out_lfc_s = np.zeros(G) if q == 1 else np.full(G, np.nan)
+    out_se = np.full(G, np.nan)
+    out_stat = np.zeros(G); out_p = np.ones(G); out_df = np.ones(G); out_lfsr = np.full(G, np.nan)
+    out_tested = np.zeros(G, dtype=bool); out_conv = np.ones(G, dtype=bool)
+    out_lfc[expr_idx] = lfc_e; out_lfc_s[expr_idx] = lfc_s_e; out_se[expr_idx] = se_e
+    out_stat[expr_idx] = F_stat; out_p[expr_idx] = pvals_e; out_df[expr_idx] = df_total; out_lfsr[expr_idx] = lfsr_e
+    out_tested[expr_idx] = True; out_conv[expr_idx] = conv_all
+
+    return {
+        "log2fc": out_lfc, "log2fc_shrunk": out_lfc_s, "se": out_se,
+        "stat": out_stat, "pval": out_p, "df_total": out_df, "lfsr": out_lfsr,
+        "tested": out_tested, "converged": out_conv,
+        "d0_global": eb["d0_global"], "kappa4_donor": float(kappa4_prior), "geff_ratio": float(geff_prior),
+        "block_mode": block_mode_stratum, "block_icc": 0.0,
+        "n_donors_used": int(len(np.unique(d_obs))),
+        "n_clusters": int(B_cl), "df_cluster": float(df_cl),
+    }
+

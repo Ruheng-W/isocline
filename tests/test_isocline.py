@@ -111,6 +111,7 @@ def test_embedding_rotation_and_sparse_dense_and_largeN_cell_permutation():
     a2 = ad.AnnData(X=Y, obs=obs); a2.obsm["X_pca"] = Z @ Q_rot
     r1 = isocline.de(a1, "d", "~ c", "c[T.B]", basis="X_pca", backend="cpp")
     r2 = isocline.de(a2, "d", "~ c", "c[T.B]", basis="X_pca", backend="cpp")
+    assert np.max(np.abs(r1.table["log2fc"].values - r2.table["log2fc"].values)) < 1e-12
     assert np.max(np.abs(r1.table["pval"].values - r2.table["pval"].values)) < 1e-9
 
     # Sparse vs Dense auto-PCA invariance
@@ -1003,3 +1004,178 @@ def test_two_disjoint_small_rare_islands_not_merged_under_pure_da(backend):
     res = isocline.de(adata, "d", "~ c", "c[T.B]", basis="X_pca", backend=backend)
     n_fp = int((res.table["padj"].values < 0.05).sum())
     assert n_fp == 0, f"Expected 0 BH FPs on pure-DA two-island null, got {n_fp} on backend={backend}"
+
+
+def test_quadratic_nb_profile_mle_and_scaled_moments_high_phi():
+    """Exact quadratic NB profile MLE removes severe unequal-depth pairwise gauge bias and matches
+    C++ vs NumPy; scaled NB moments satisfy phi_e = phi and stay accurate for phi up to 1000."""
+    import scipy.special as special
+    from isocline._backends import pairwise_shifts
+
+    rng = np.random.default_rng(1001)
+    G = 4000
+    lam = np.exp(rng.normal(np.log(20.0), 1.0, G))
+    phi = 1.0
+    r = 1.0 / phi
+    y1 = rng.poisson(rng.gamma(r, (20.0 * lam) / r)).astype(np.float64)
+    y2 = rng.poisson(rng.gamma(r, lam / r)).astype(np.float64)
+    C = np.vstack([y1, y2])
+    L = np.array([y1.sum(), y2.sum()], dtype=np.float64)
+    k = np.ones(2, dtype=np.float64)
+    ph = np.full((2, G), phi, dtype=np.float64)
+    pairs = np.array([[0, 1]], dtype=np.int32)
+    d_cpp, i_cpp = pairwise_shifts(C, L, k, ph, pairs, backend="cpp")
+    d_np, _ = pairwise_shifts(C, L, k, ph, pairs, backend="numpy")
+    assert abs(float(d_cpp[0]) / np.log(2.0)) < 0.25, f"Unequal-depth bias too large: {d_cpp[0]}"
+    assert abs(float(d_cpp[0] - d_np[0])) < 1e-10
+    assert float(i_cpp[0]) > 500.0
+
+    # Exact scaling invariance: D_NB(k*Y, k*mu; k, phi) == D_NB(Y, mu; 1, phi)
+    e1, v1 = expected_deviance_moments(np.array([[10.0]]), np.array([1.0]), np.array([[1.0]]), backend="cpp")
+    e10, v10 = expected_deviance_moments(np.array([[100.0]]), np.array([10.0]), np.array([[1.0]]), backend="cpp")
+    e10n, v10n = expected_deviance_moments(np.array([[100.0]]), np.array([10.0]), np.array([[1.0]]), backend="numpy")
+    assert np.allclose(e1, e10, rtol=1e-12) and np.allclose(v1, v10, rtol=1e-12)
+    assert np.allclose(e10, e10n, rtol=1e-3) and np.allclose(v10, v10n, rtol=1e-3)
+
+    # High-phi tail accuracy against brute-force discrete NB sum and C++ vs NumPy parity
+    for mu_val, phi_val in [(0.2, 500.0), (0.5, 500.0), (1.0, 200.0), (1.0, 500.0), (1.4, 1000.0), (2.0, 500.0)]:
+        r_v = 1.0 / phi_val
+        lq = -np.log1p(r_v / mu_val)
+        lp = -np.log1p(mu_val / r_v)
+        ks = np.arange(0, int(np.ceil(50.0 / (-lq))) + 50, dtype=np.float64)
+        pmf = np.exp(special.gammaln(ks + r_v) - special.gammaln(r_v) - special.gammaln(ks + 1.0) + r_v * lp + ks * lq)
+        pmf /= pmf.sum()
+        dv = np.where(ks > 0, ks * np.log(np.maximum(ks, 1e-300) / mu_val), 0.0) - (ks + r_v) * np.log((ks + r_v) / (mu_val + r_v))
+        dv = np.maximum(0.0, 2.0 * dv)
+        e_ref = float((pmf * dv).sum())
+        v_ref = float((pmf * dv * dv).sum() - e_ref * e_ref)
+        ec, vc = expected_deviance_moments(np.array([[mu_val]]), np.array([1.0]), np.array([[phi_val]]), backend="cpp")
+        en, vn = expected_deviance_moments(np.array([[mu_val]]), np.array([1.0]), np.array([[phi_val]]), backend="numpy")
+        assert abs(float(ec[0, 0]) - e_ref) / e_ref < 5e-3, f"C++ E mismatch at ({mu_val}, {phi_val})"
+        assert abs(float(vc[0, 0]) - v_ref) / v_ref < 1e-2, f"C++ V mismatch at ({mu_val}, {phi_val})"
+        assert abs(float(ec[0, 0] - en[0, 0])) / e_ref < 2e-3
+        assert abs(float(vc[0, 0] - vn[0, 0])) / v_ref < 2e-3
+
+
+def test_outlier_proof_splitting_singleton_nuisance_and_route_invariance():
+    """Single extreme outlier does not collapse K_strata; a singleton nuisance covariate level
+    does not collapse K_strata to 1; and passing the auto-PCA embedding back via obsm gives identical results."""
+    from isocline.manifold import build_pure_graph_manifold, _is_identifiable_donor_counts
+    from isocline.api import _auto_pca_embedding
+
+    rng = np.random.default_rng(2002)
+    N, D, r = 6000, 12, 5
+    d_idx = np.repeat(np.arange(D), N // D)
+    c_idx = (d_idx >= 6).astype(int)
+    X_cond = np.column_stack([np.ones(D), (np.arange(D) >= 6).astype(float)])
+
+    Z_cl = rng.normal(0.0, 1.0, (N, r))
+    Z_cl[np.arange(N) % 2 == 1, 0] += 5.0
+    Z_cl_out = Z_cl.copy(); Z_cl_out[0] += 500.0
+    k_clean = build_pure_graph_manifold(Z_cl, d_idx, D, X_cond, p0=1)["K_strata"]
+    k_out = build_pure_graph_manifold(Z_cl_out, d_idx, D, X_cond, p0=1)["K_strata"]
+    assert k_clean >= 10 and k_out >= k_clean - 2
+
+    # Steep gradient + 1 extreme outlier
+    t_g = np.where(c_idx == 0, rng.normal(-0.8, 0.5, N), rng.normal(0.8, 0.5, N))
+    Z_gr = np.column_stack([t_g, rng.normal(0.0, 0.2, (N, r - 1))])
+    Z_gr_out = Z_gr.copy(); Z_gr_out[0] += 500.0
+    assert build_pure_graph_manifold(Z_gr_out, d_idx, D, X_cond, p0=1)["K_strata"] >= 8
+
+    # Contrast singleton (1 treated vs 5 controls) must be rejected; 2 treated vs 5 controls accepted
+    dc_1v5 = np.array([1, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0])
+    dc_2v5 = np.array([1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0])
+    assert _is_identifiable_donor_counts(dc_1v5, X_cond, p0=1) is False
+    assert _is_identifiable_donor_counts(dc_2v5, X_cond, p0=1) is True
+
+    # Singleton nuisance covariate (1 male donor out of 12): contrast leverage ignores nuisance singleton
+    sex = np.zeros(D); sex[0] = 1.0
+    X_sex = np.column_stack([np.ones(D), sex, (np.arange(D) >= 6).astype(float)])
+    k_sex = build_pure_graph_manifold(Z_cl, d_idx, D, X_sex, p0=2)["K_strata"]
+    assert k_sex >= 10, f"Singleton nuisance covariate collapsed manifold to K={k_sex}"
+
+    # Passing exact same Z via basis='auto' vs obsm gives identical p-values
+    N_s, G_s = 1200, 150
+    ds = np.repeat(np.arange(8), N_s // 8)
+    Ys = sp.csr_matrix(rng.poisson(3.0, (N_s, G_s)).astype(np.float64))
+    obs = pd.DataFrame({"d": [f"D{i}" for i in ds], "c": ["B" if i >= 4 else "A" for i in ds]})
+    ad_auto = ad.AnnData(X=Ys, obs=obs)
+    r_auto = isocline.de(ad_auto, "d", "~ c", "c[T.B]", basis="auto", backend="cpp")
+    Z_auto = _auto_pca_embedding(Ys, ds, 8, max_comps=50)
+    ad_obsm = ad.AnnData(X=Ys, obs=obs); ad_obsm.obsm["X_pca"] = Z_auto
+    r_obsm = isocline.de(ad_obsm, "d", "~ c", "c[T.B]", basis="X_pca", backend="cpp")
+    assert np.max(np.abs(r_auto.table["pval"].values - r_obsm.table["pval"].values)) < 1e-10
+
+
+def test_joint_stratum_blocked_dropout_and_blocked_smooth_modes():
+    """Joint stratum-blocked QLF eliminates missing-stratum substitution bias,
+    and influence-function smooth spectral modes remain active under block=."""
+    rng = np.random.default_rng(3003)
+    D, G = 16, 400
+    rows, obs_d, obs_c, obs_ct = [], [], [], []
+    base = rng.normal(-6.5, 0.9, G)
+    mk = np.zeros(G); mk[:60] = 2.0
+    u = rng.normal(0.0, 0.15, (D, G))
+    for d in range(D):
+        cond = "B" if d >= 8 else "A"
+        drop_s0 = (cond == "B") and (d in (8, 9, 10))
+        for ct, n_c in ((0, 0 if drop_s0 else 120), (1, 120)):
+            if n_c == 0:
+                continue
+            rt = np.exp(base + (mk if ct == 0 else 0.0) + u[d]); rt /= rt.sum()
+            rows.append(rng.poisson(2000.0 * rt, (n_c, G)).astype(np.float64))
+            obs_d.extend([f"D{d}"] * n_c); obs_c.extend([cond] * n_c); obs_ct.extend([f"CT{ct}"] * n_c)
+    rd = isocline.de(ad.AnnData(X=sp.csr_matrix(np.vstack(rows)), obs=pd.DataFrame({"d": obs_d, "c": obs_c, "ct": obs_ct})), "d", "~ c", "c[T.B]", strata_key="ct", backend="cpp")
+    assert rd.diagnostics["reference_measure_mode"] == "joint_stratum_blocked"
+    assert int((rd.table["padj"].values[:60] < 0.05).sum()) == 0
+    assert abs(float(np.nanmedian(rd.table["log2fc"].values[:60]))) < 0.08
+
+    # Paired scRNA-seq with block='patient' enables smooth spectral modes
+    B_p = 6; D_p = 2 * B_p; n_per = 150; N_p = D_p * n_per; G_p = 200
+    s_idx = np.repeat(np.arange(D_p), n_per)
+    p_idx = s_idx // 2
+    t_idx = s_idx % 2
+    tv = rng.uniform(-1.0, 1.0, N_p)
+    Zp = np.column_stack([tv * 2.0, rng.normal(0.0, 0.2, (N_p, 3))])
+    lr = np.log(4.0) + rng.normal(0.0, 0.2, (B_p, G_p))[p_idx]
+    lr[:, :20] += np.outer(t_idx * tv, np.full(20, 1.4))
+    Yp = sp.csr_matrix(rng.poisson(np.exp(lr)).astype(np.float64))
+    obsp = pd.DataFrame({"sid": [f"S{i}" for i in s_idx], "pat": [f"P{i}" for i in p_idx], "trt": ["T" if i else "C" for i in t_idx]})
+    ap = ad.AnnData(X=Yp, obs=obsp); ap.obsm["X_pca"] = Zp
+    rp = isocline.de(ap, "sid", "~ trt", "trt[T.T]", block="pat", basis="X_pca", backend="cpp")
+    assert rp.diagnostics["has_smooth"] is True
+    assert rp.diagnostics["block_mode"] == "fixed_schur"
+    assert float((rp.table["padj"].values[:20] < 0.05).mean()) >= 0.70
+
+
+def test_random_intercept_whitened_geff_zero_icc_and_psi_cap():
+    """Whitened G_eff recovers ~1.0 at ICC=0.8 on independent genes, ICC=0 stays calibrated
+    under the same unified GLS solver, and psi_cell cap allows bursting genes up to 500."""
+    from isocline.math_core import compute_strata_sufficient_stats
+
+    rng = np.random.default_rng(4004)
+    B, m, G = 10, 10, 1000
+    D = B * m
+    b_idx = np.repeat(np.arange(B), m)
+    meta = pd.DataFrame({
+        "donor": [f"D{i}" for i in b_idx],
+        "disease": ["A" if i < 5 else "B" for i in b_idx],
+        "tissue": [f"T{j % 5}" for j in range(D)],
+    }, index=[f"S{i}" for i in range(D)])
+    for icc in (0.0, 0.8):
+        ub = rng.normal(0.0, 0.5 * np.sqrt(icc), (B, G))[b_idx]
+        uw = rng.normal(0.0, 0.5 * np.sqrt(1.0 - icc), (D, G))
+        Y = rng.poisson(np.exp(np.log(150.0) + ub + uw)).astype(np.float64)
+        res = isocline.bulk(pd.DataFrame(Y, index=meta.index), meta, "~ disease + tissue", "disease[T.B]", block="donor", backend="cpp")
+        assert res.diagnostics["block_mode"] == "random_intercept"
+        assert res.diagnostics["geff_ratio"] > 0.85, f"geff_ratio collapsed at ICC={icc}: {res.diagnostics['geff_ratio']}"
+        assert float((res.table["pval"].values < 0.05).mean()) < 0.09
+        assert int((res.table["padj"].values < 0.05).sum()) == 0
+
+    # Verify psi_cell cap allows bursting genes above 20.0 (up to 500.0)
+    N_c, D_c, G_c = 1000, 4, 1000
+    Yc = rng.poisson(1.0, (N_c, G_c)).astype(np.float64)
+    Yc[:, 0] = 0.0
+    Yc[0::250, 0] = 5000.0
+    st = compute_strata_sufficient_stats(sp.csr_matrix(Yc), np.repeat(np.arange(D_c), N_c // D_c), np.zeros(N_c, dtype=np.int64), K=1, D=D_c, backend="cpp")
+    assert 20.5 < float(st["psi_cell"][0, 0]) <= 500.0

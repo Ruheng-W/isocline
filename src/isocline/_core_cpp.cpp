@@ -1,4 +1,4 @@
-// Isocline C++17 + OpenMP Native Engine (v0.2.0 — Pure C ABI, 64-bit indexing, zero-copy streaming)
+// Isocline C++17 + OpenMP Native Engine (v0.3.0 — Pure C ABI, 64-bit indexing, zero-copy streaming)
 // Exact float64 implementations of:
 //   1. solve_firth_qlf_c: Batched Full-p Heinze-Schemper Firth QLF IRLS (w/ optional offset_dg, weights_dg, converged_out)
 //   2. solve_block_firth_qlf_c: Exact Generalized Block-Schur Firth QLF for arbitrary block sizes m_b >= 1 (O(G * D * p^2))
@@ -158,10 +158,15 @@ inline void nb_exact_deviance_moments(double mu_e, double phi_e, double& e_out, 
         double mass = pmf_mode;
         double cut = pmf_mode * 1e-14;
 
-        // March right from mode
+        // March right from mode; for heavy-tailed NB (r < 2), q^k decays with rate -log(q) ~ r/mu
         double pmf = pmf_mode;
         double q_nb = std::exp(log_q);
-        for (int64_t kk = k_mode + 1; kk <= k_mode + 1500; ++kk) {
+        int64_t right_steps = 1500;
+        if (r < 2.0) {
+            double neg_lq = std::max(-log_q, 1e-6);
+            right_steps = std::max<int64_t>(1500, std::min<int64_t>((int64_t)std::ceil(40.0 / neg_lq) + 50, 200000));
+        }
+        for (int64_t kk = k_mode + 1; kk <= k_mode + right_steps; ++kk) {
             pmf *= ((r + (double)(kk - 1)) / (double)kk) * q_nb;
             if (pmf < cut && mass > 0.999999) break;
             if (pmf <= 1e-300) break;
@@ -337,13 +342,21 @@ inline void pairwise_em_newton_step(
     for (int64_t idx = 0; idx < Ga; ++idx) {
         int64_t g = act_idx[idx];
         double y1 = c1[g], y2 = c2[g];
-        double S = y1 + y2;
         double ph1 = std::max(p1[g], 1e-6), ph2 = std::max(p2[g], 1e-6);
+        double k1_s = std::max(k1, 1e-12), k2_s = std::max(k2, 1e-12);
         double p = (o1 && o2) ? expit_clamped(log_L_ratio + (o1[g] - o2[g]) + in.delta) : p_base;
         double q = 1.0 - p;
-        double mu1 = std::max(p * S, 1e-12);
-        double mu2 = std::max(q * S, 1e-12);
-        double dev_pair = nb_unit_dev(y1, mu1, k1, ph1) + nb_unit_dev(y2, mu2, k2, ph2);
+        // Exact closed-form quadratic NB profile MLE for nuisance gene abundance c = exp(alpha_g)
+        double A = -(ph1 + ph2) * p * q;
+        double B = (ph2 * y1 * q + ph1 * y2 * p) - (k2_s * p + k1_s * q);
+        double C0 = k2_s * y1 + k1_s * y2;
+        double disc = std::hypot(B, 2.0 * std::sqrt(std::max((-A) * C0, 0.0)));
+        double c_hat = (B >= 0.0 && (-A) > 1e-30)
+            ? ((B + disc) / (-2.0 * A))
+            : ((2.0 * C0) / std::max(disc - B, 1e-30));
+        double mu1 = std::max(p * c_hat, 1e-12);
+        double mu2 = std::max(q * c_hat, 1e-12);
+        double dev_pair = nb_unit_dev(y1, mu1, k1_s, ph1) + nb_unit_dev(y2, mu2, k2_s, ph2);
         double resid = q * y1 - p * y2;
         double z = (resid >= 0.0 ? 1.0 : -1.0) * std::sqrt(std::max(dev_pair, 0.0));
         double z2 = z * z;
@@ -368,10 +381,13 @@ inline void pairwise_em_newton_step(
             sum_neg[kk] += nn_v[kk] / denom;
         }
 
-        double w1 = mu1 / std::max(k1 + ph1 * mu1, 1e-12);
-        double w2 = mu2 / std::max(k2 + ph2 * mu2, 1e-12);
-        double w_pair = (w1 * w2) / std::max(w1 + w2, 1e-15);
-        double sc_delta = w_pair * (y1 / mu1 - y2 / mu2);
+        double d1 = std::max(k1_s + ph1 * mu1, 1e-12);
+        double d2 = std::max(k2_s + ph2 * mu2, 1e-12);
+        double w1 = mu1 / d1;
+        double w2 = mu2 / d2;
+        double w_sum = std::max(w1 + w2, 1e-15);
+        double w_pair = (w1 * w2) / w_sum;
+        double sc_delta = (w2 * ((y1 - mu1) / d1) - w1 * ((y2 - mu2) / d2)) / w_sum;
         curv += r0 * w_pair;
         grad += r0 * sc_delta;
     }
@@ -1106,13 +1122,13 @@ ISOCLINE_API void solve_block_firth_qlf_c(
 // ---------------------------------------------------------------------------
 // 3. Unified Exact Continuous NB Expected-Deviance Moments (Zero mu=25 Cliff, Zero Clamps!)
 // ---------------------------------------------------------------------------
-// Exact once-initialized 121 x 81 bicubic-interpolated table over log10(mu) in [-6, 6] x log10(phi) in [-6, 2]
-// populated by nb_exact_deviance_moments (<2 ms init; <0.05% max error; ~200x faster on 15M entries!)
+// Exact once-initialized 121 x 91 bicubic-interpolated table over log10(mu) in [-6, 6] x log10(phi) in [-6, 3]
+// populated by nb_exact_deviance_moments (<0.01% E[D], <0.8% summed / <1.7% quadrature V[D] error up to phi=1000)
 struct NbMomentsTable {
     static constexpr int NM = 121;
-    static constexpr int NP = 81;
+    static constexpr int NP = 91;
     static constexpr double LM_MIN = -6.0, LM_MAX = 6.0;
-    static constexpr double LP_MIN = -6.0, LP_MAX = 2.0;
+    static constexpr double LP_MIN = -6.0, LP_MAX = 3.0;
     static constexpr double INV_DM = (NM - 1) / (LM_MAX - LM_MIN); // 10 pts/decade
     static constexpr double INV_DP = (NP - 1) / (LP_MAX - LP_MIN); // 10 pts/decade
     double logE[NM * NP];
@@ -1181,7 +1197,7 @@ ISOCLINE_API void expected_deviance_moments_c(
             size_t idx = (size_t)d * (size_t)G + (size_t)g;
             double kd = std::max(k[d], 1e-12);
             double mu_e = std::max(mu[idx] / kd, 1e-12);
-            double phi_e = std::max(phi[idx] * kd, 1e-10);
+            double phi_e = std::max(phi[idx], 1e-10);
             if (!tbl.eval(mu_e, phi_e, e_out[idx], v_out[idx])) {
                 nb_exact_deviance_moments(mu_e, phi_e, e_out[idx], v_out[idx]);
             }

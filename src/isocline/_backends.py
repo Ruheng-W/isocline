@@ -120,7 +120,7 @@ def _load_cpp_lib():
 
     for cxx in compilers:
         cxx_tag = hashlib.sha256(cxx.encode("utf-8")).hexdigest()[:8]
-        cand_so = os.path.join(cache, f"libisocline_v020_{src_hash}_{cxx_tag}.so")
+        cand_so = os.path.join(cache, f"libisocline_v030_{src_hash}_{cxx_tag}.so")
         if os.path.exists(cand_so):
             so_path = cand_so
             break
@@ -652,12 +652,12 @@ def solve_paired_firth_qlf(Cn, Cp, Ln, Lp, kn, kp, phin, phip, X, X0, max_iter: 
 
 
 def _build_np_nb_table():
-    """Build exact 121 x 81 continuous NB deviance-moment table matching C++17 NbMomentsTable."""
+    """Build exact 121 x 91 continuous NB deviance-moment table matching C++17 NbMomentsTable."""
     global _NP_NB_TABLE
     if _NP_NB_TABLE is not None:
         return _NP_NB_TABLE
     lm_grid = np.linspace(-6.0, 6.0, 121)
-    lp_grid = np.linspace(-6.0, 2.0, 81)
+    lp_grid = np.linspace(-6.0, 3.0, 91)
     gl_x, gl_w = np.polynomial.legendre.leggauss(32)
     logE = np.empty((len(lm_grid), len(lp_grid)), dtype=np.float64)
     logV = np.empty((len(lm_grid), len(lp_grid)), dtype=np.float64)
@@ -673,10 +673,12 @@ def _build_np_nb_table():
             log_q = -np.log1p(r / mu)
             lg_r = float(special.gammaln(r))
             if sd <= 45.0:
-                # Heavy-tailed NB (r < 1) decays like q^k with rate -log(q) ~ r/mu; cover >= 1e-14 tail!
-                tail_sd = 35.0 if r < 2.0 else 14.0
+                # Heavy-tailed NB (r < 2) decays like q^k with rate -log(q) ~ r/mu; 40/-log(q) covers < 1e-17 tail
                 k_lo = max(0, int(np.floor(mu - 14.0 * sd)) - 5)
-                k_hi = int(np.ceil(mu + tail_sd * sd)) + 50
+                if r < 2.0:
+                    k_hi = max(1500, min(int(np.ceil(40.0 / max(-log_q, 1e-6))) + 50, 200000))
+                else:
+                    k_hi = int(np.ceil(mu + 14.0 * sd)) + 50
                 ks = np.arange(k_lo, max(k_hi, k_lo + 2), dtype=np.float64)
                 lpmf = special.gammaln(ks + r) - lg_r - special.gammaln(ks + 1.0) + r * log_p + ks * log_q
                 pmf = np.exp(np.clip(lpmf, -700.0, 0.0))
@@ -752,7 +754,7 @@ def expected_deviance_moments(mu, k, phi, backend: str = "auto"):
         )
         return e_o, v_o
 
-    # Chunked exact 121 x 81 Catmull-Rom table lookup in NumPy (<5 MB RAM even at D=500, G=30,000; exact C++ parity!)
+    # Chunked exact 121 x 91 Catmull-Rom table lookup in NumPy (<5 MB RAM even at D=500, G=30,000; exact C++ parity!)
     lm_g, lp_g, logE, logV = _build_np_nb_table()
     nm, np_ = len(lm_g), len(lp_g)
     inv_dm = (nm - 1) / (lm_g[-1] - lm_g[0])
@@ -764,7 +766,7 @@ def expected_deviance_moments(mu, k, phi, backend: str = "auto"):
     for s in range(0, G, blk):
         e = min(G, s + blk)
         mu_e = np.maximum(mu[:, s:e] / k_col, 1e-12)
-        phi_e = np.maximum(phi[:, s:e] * k_col, 1e-10)
+        phi_e = np.maximum(phi[:, s:e], 1e-10)
         fm = np.clip((np.log10(mu_e) - lm_g[0]) * inv_dm, 0.0, nm - 1.000001)
         fp = np.clip((np.log10(phi_e) - lp_g[0]) * inv_dp, 0.0, np_ - 1.000001)
         im = fm.astype(np.int64); ip = fp.astype(np.int64)
@@ -840,9 +842,20 @@ def pairwise_shifts(C, L, k, phi, pairs: np.ndarray, offset_dg: np.ndarray | Non
             dl, p0, pp, pn, _ = st
             p_v = special.expit(np.clip(log_Lr + (odiff if odiff is not None else 0.0) + dl, -20.0, 20.0))
             q_v = 1.0 - p_v
-            mu1 = np.maximum(p_v * Sa, 1e-12)
-            mu2 = np.maximum(q_v * Sa, 1e-12)
-            dev_pair = _nb_quasi_deviance_np(y1a, mu1, k[d1], ph1) + _nb_quasi_deviance_np(y2a, mu2, k[d2], ph2)
+            k1_s = max(float(k[d1]), 1e-12)
+            k2_s = max(float(k[d2]), 1e-12)
+            A = -(ph1 + ph2) * p_v * q_v
+            B = (ph2 * y1a * q_v + ph1 * y2a * p_v) - (k2_s * p_v + k1_s * q_v)
+            C0 = k2_s * y1a + k1_s * y2a
+            disc = np.hypot(B, 2.0 * np.sqrt(np.maximum((-A) * C0, 0.0)))
+            c_hat = np.where(
+                (B >= 0.0) & ((-A) > 1e-30),
+                (B + disc) / np.maximum(-2.0 * A, 1e-30),
+                (2.0 * C0) / np.maximum(disc - B, 1e-30),
+            )
+            mu1 = np.maximum(p_v * c_hat, 1e-12)
+            mu2 = np.maximum(q_v * c_hat, 1e-12)
+            dev_pair = _nb_quasi_deviance_np(y1a, mu1, k1_s, ph1) + _nb_quasi_deviance_np(y2a, mu2, k2_s, ph2)
             resid = q_v * y1a - p_v * y2a
             z = np.where(resid >= 0.0, 1.0, -1.0) * np.sqrt(np.maximum(dev_pair, 0.0))
             f0 = np.exp(-0.5 * np.minimum(z * z, 700.0)) / np.sqrt(2.0 * np.pi)
@@ -860,10 +873,13 @@ def pairwise_shifts(C, L, k, phi, pairs: np.ndarray, offset_dg: np.ndarray | Non
             pn_n = np.maximum((nnv / denom[:, None]).mean(axis=0), 1e-5)
             tot_p = p0_n + pp_n.sum() + pn_n.sum()
             p0_n /= tot_p; pp_n /= tot_p; pn_n /= tot_p
-            w1 = mu1 / np.maximum(k[d1] + ph1 * mu1, 1e-12)
-            w2 = mu2 / np.maximum(k[d2] + ph2 * mu2, 1e-12)
-            w_pair = (w1 * w2) / np.maximum(w1 + w2, 1e-15)
-            sc_delta = w_pair * (y1a / mu1 - y2a / mu2)
+            d1_v = np.maximum(k1_s + ph1 * mu1, 1e-12)
+            d2_v = np.maximum(k2_s + ph2 * mu2, 1e-12)
+            w1 = mu1 / d1_v
+            w2 = mu2 / d2_v
+            w_sum = np.maximum(w1 + w2, 1e-15)
+            w_pair = (w1 * w2) / w_sum
+            sc_delta = (w2 * ((y1a - mu1) / d1_v) - w1 * ((y2a - mu2) / d2_v)) / w_sum
             cv = float(np.sum(r0 * w_pair))
             gr = float(np.sum(r0 * sc_delta))
             stp = float(np.clip(gr / cv, -1.0, 1.0)) if cv > 1e-12 else 0.0

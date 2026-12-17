@@ -1,4 +1,4 @@
-"""Public user API for Isocline v0.2.0: unified Bulk, Discrete, Mixed/Blocked & Continuous Single-Cell DE."""
+"""Public user API for Isocline v0.3.0: unified Bulk, Discrete, Mixed/Blocked & Continuous Single-Cell DE."""
 from __future__ import annotations
 from dataclasses import dataclass, field
 import time
@@ -7,6 +7,7 @@ import warnings
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
+import scipy.stats as stats
 from statsmodels.stats.multitest import multipletests
 
 from ._backends import resolve_backend
@@ -15,14 +16,13 @@ from .math_core import (
     build_design_and_contrast,
     compute_strata_sufficient_stats,
     fit_isocline_atom,
-    fit_paired_isocline_atom,
+    fit_joint_stratum_global,
+    smyth_phipson_eb,
     asymmetric_ash_shrink,
 )
 from .manifold import (
     build_pure_graph_manifold,
     classify_identifiable_strata,
-    compute_overlap_reference_measure,
-    build_standardized_atom,
     combine_weighted_simes,
     interpolate_cell_isoclines,
 )
@@ -126,15 +126,26 @@ def _auto_pca_embedding(Y, donor_idx: np.ndarray, D: int, max_comps: int = 50, c
     N, G = Y.shape
     n_c = min(max_comps, max(1, N - 1), max(1, G - 1))
 
-    # Pass 1: Exact per-gene mean & variance of log1p(1e4 * Y / lib) in O(G) RAM!
+    # Pass 1: Exact per-gene mean & within-donor variance of log1p(1e4 * Y / lib)
     sum_g = np.zeros(G, dtype=np.float64)
     sum2_g = np.zeros(G, dtype=np.float64)
+    donor_counts = np.bincount(donor_idx, minlength=D).astype(np.float64)
+    pres_d = donor_counts > 0
+    track_within = (int(np.sum(pres_d)) > 1) and (D * G <= 100_000_000)
+    donor_sums_all = np.zeros((D, G), dtype=np.float64) if track_within else None
     for s, e, blk in iter_row_chunks(Y, chunk_size=chunk_size):
         if sp.issparse(blk):
             lib = np.maximum(np.asarray(blk.sum(axis=1)).ravel().astype(np.float64), 1.0)
             bn = sp.diags(1e4 / lib) @ blk.astype(np.float64)
             bn.data = np.log1p(np.maximum(bn.data, 0.0))
             sum_g += np.asarray(bn.sum(axis=0)).ravel()
+            if track_within:
+                d_c = donor_idx[s:e]
+                M_d = sp.csr_matrix(
+                    (np.ones(e - s, dtype=np.float64), (d_c, np.arange(e - s))),
+                    shape=(D, e - s),
+                )
+                donor_sums_all += (M_d @ bn).toarray()
             bn.data = bn.data ** 2
             sum2_g += np.asarray(bn.sum(axis=0)).ravel()
         else:
@@ -142,10 +153,22 @@ def _auto_pca_embedding(Y, donor_idx: np.ndarray, D: int, max_comps: int = 50, c
             lib = np.maximum(arr.sum(axis=1, keepdims=True), 1.0)
             bn = np.log1p(arr * (1e4 / lib))
             sum_g += bn.sum(axis=0)
+            if track_within:
+                d_c = donor_idx[s:e]
+                M_d = sp.csr_matrix(
+                    (np.ones(e - s, dtype=np.float64), (d_c, np.arange(e - s))),
+                    shape=(D, e - s),
+                )
+                donor_sums_all += M_d @ bn
             sum2_g += np.sum(bn * bn, axis=0)
 
     mean_g = sum_g / float(N)
-    var_g = np.maximum(sum2_g / float(N) - mean_g ** 2, 0.0)
+    if track_within:
+        between_ss = np.sum((donor_sums_all[pres_d] ** 2) / donor_counts[pres_d][:, None], axis=0)
+        var_g = np.maximum((sum2_g - between_ss) / float(N), 0.0)
+        del donor_sums_all
+    else:
+        var_g = np.maximum(sum2_g / float(N) - mean_g ** 2, 0.0)
 
     if G > 2000:
         top_g = np.sort(np.argsort(var_g)[-2000:])
@@ -523,32 +546,186 @@ def de(
                 f"Requested basis {basis!r} not found in adata.obsm (available: {list(adata.obsm.keys())}). "
                 "Pass basis='within_donor_pca', basis='auto', or basis=None for global mode."
             )
-        mf = build_pure_graph_manifold(Z, donor_idx, D, X)
+        mf = build_pure_graph_manifold(Z, donor_idx, D, X, p0=p0)
         strata = mf["strata"]
         K = mf["K_strata"]
         stratum_names = [f"stratum_{k}" for k in range(K)]
         mode_name = "continuous_manifold"
 
-    # Step 1: Streaming 2-pass zero-copy sufficient statistics (never allocates (K,D,G) Q or CYe!)
+    # Step 1: Streaming 2-pass zero-copy sufficient statistics
     st_all = compute_strata_sufficient_stats(
         Y, donor_idx, strata, K=K, D=D, backend=b, chunk_size=chunk_size,
     )
     C_kdg = st_all["C"]
     valid_strata, da_only_strata = classify_identifiable_strata(st_all["L"], X)
     L_kd, kappa_kd, rho_kd, psi_kg = st_all["L"], st_all["kappa"], st_all["rho"], st_all["psi_cell"]
+    val_k = np.where(valid_strata)[0]
+    Kv = len(val_k)
 
-    # Single continuous harmonic-mean donor-overlap reference measure pi_k (zero 75%/50% cliff!)
-    pi_k = compute_overlap_reference_measure(L_kd, valid_strata)
-    reference_measure_mode = "continuous_overlap"
-    atom_glob = (
-        build_standardized_atom(pi_k, C_kdg, L_kd, kappa_kd, rho_kd, psi_kg, X, return_phi_cell=True)
-        if pi_k.sum() > 1e-12
-        else None
-    )
+    # Precompute smooth spectral eigenmodes on val_k (works for ALL designs including block=, offset=, weights=, TREAT!)
+    R_s = 0
+    mode_w_pos = None
+    mode_w_neg = None
+    mode_simes_w = None
+    if mf["K_coarse_full"] is not None and Kv >= 3:
+        Kc = mf["K_coarse_full"][np.ix_(val_k, val_k)]
+        dc = np.maximum(Kc.sum(axis=1), 1e-12)
+        Sc = Kc / np.sqrt(np.outer(dc, dc))
+        evals_c, evecs_c = np.linalg.eigh(Sc)
+        order = np.argsort(evals_c)[::-1]
+        evals_c, evecs_c = evals_c[order], evecs_c[:, order]
+        lam_c = np.maximum(0.0, 1.0 - evals_c[1:])
+        R_cand = min(int(np.sum(lam_c < 0.95)), 6)
+        if R_cand > 0:
+            # Abundance-weighted (non-collapsing) reference measure across identifiable strata
+            pi_s = L_kd[val_k].sum(axis=1)
+            pi_s = pi_s / max(float(pi_s.sum()), 1e-12)
+            Phi_raw = evecs_c[:, 1:1 + R_cand] / np.sqrt(np.maximum(dc, 1e-12))[:, None]
+            m_idx = np.argmax(np.abs(Phi_raw), axis=0)
+            s_phi = np.sign(Phi_raw[m_idx, np.arange(Phi_raw.shape[1])])
+            Phi_raw = Phi_raw * np.where(s_phi == 0, 1.0, s_phi)[None, :]
+            wp_list, wn_list, sw_list = [], [], []
+            for r_i in range(R_cand):
+                v = Phi_raw[:, r_i].copy()
+                v -= np.sum(pi_s * v)
+                vp = np.maximum(v, 0.0) * pi_s
+                vn = np.maximum(-v, 0.0) * pi_s
+                if vp.sum() <= 1e-10 or vn.sum() <= 1e-10:
+                    continue
+                wp_list.append(vp / vp.sum())
+                wn_list.append(vn / vn.sum())
+                sw_list.append(1.0 / (1.0 + lam_c[r_i]))
+            if wp_list:
+                R_s = len(wp_list)
+                mode_w_pos = np.vstack(wp_list)  # (R_s, Kv)
+                mode_w_neg = np.vstack(wn_list)  # (R_s, Kv)
+                mode_simes_w = np.array(sw_list, dtype=np.float64)
 
-    if atom_glob is not None:
-        C_g, L_g, k_g, r_g, psi_g, phi_cell_g = atom_glob
+    # Cluster IDs for donor/block-clustered cross-stratum influence aggregation
+    if block_id is not None:
+        _, cl_id = np.unique(block_id, return_inverse=True)
+        cl_id = cl_id.astype(np.int64)
+        B_cl = int(np.max(cl_id)) + 1
     else:
+        cl_id = np.arange(D, dtype=np.int64)
+        B_cl = D
+
+    # Accumulators for influence-function smooth spectral modes (zero extra IRLS calls!)
+    need_smooth_inf = (R_s > 0) and (Kv >= 3)
+    if need_smooth_inf:
+        Psi_pos = np.zeros((R_s, q, B_cl, G), dtype=np.float64)
+        Psi_neg = np.zeros((R_s, q, B_cl, G), dtype=np.float64)
+        B_pos = np.zeros((R_s, q, G), dtype=np.float64)
+        B_neg = np.zeros((R_s, q, G), dtype=np.float64)
+        W_pos = np.zeros((R_s, G), dtype=np.float64)
+        W_neg = np.zeros((R_s, G), dtype=np.float64)
+        Vp_pos = np.zeros((R_s, G), dtype=np.float64)
+        Vp_neg = np.zeros((R_s, G), dtype=np.float64)
+        Vpe_pos = np.zeros((R_s, G), dtype=np.float64)
+        Vpe_neg = np.zeros((R_s, G), dtype=np.float64)
+        Vg_pos = np.zeros((R_s, G), dtype=np.float64)
+        Vg_neg = np.zeros((R_s, G), dtype=np.float64)
+
+    # Step 2: Per-stratum native-count fits
+    stratum_lfc = np.full((K, G), np.nan, dtype=np.float64)
+    stratum_se = np.full((K, G), np.nan, dtype=np.float64)
+    stratum_df = np.ones((K, G), dtype=np.float64)
+    stratum_p = np.ones((K, G), dtype=np.float64)
+    stratum_lfc_s = np.full((K, G), np.nan, dtype=np.float64) if compute_stratum_shrink else None
+    stratum_lfsr = np.full((K, G), np.nan, dtype=np.float64) if compute_stratum_shrink else None
+    tested_any = np.zeros(G, dtype=bool)
+
+    gamma_k = np.zeros((Kv, D), dtype=np.float64)
+    v_donor_k = np.zeros((Kv, D), dtype=np.float64)
+    tau2_k = np.full((Kv, G), 0.05, dtype=np.float64)
+    k4_list, geff_list = [], []
+    block_mode_stratum = "none"
+    p_rmg = np.ones((max(Kv, 1), G), dtype=np.float64)
+    lfc_rmg = np.zeros((max(Kv, 1), G), dtype=np.float64)
+    am_single = None
+
+    for i_m, k in enumerate(val_k):
+        am = fit_isocline_atom(
+            C_kdg[k], L_kd[k], kappa_kd[k], rho_kd[k], psi_kg[k],
+            X, X0, X1, block_id=block_id, offset_dg=off_dg, weights_dg=wt_dg,
+            lfc_threshold=float(lfc_threshold),
+            run_shrink=(compute_stratum_shrink or (Kv == 1)),
+            warn_low_df=(Kv == 1),
+            backend=b,
+            return_influence=need_smooth_inf,
+            cluster_id=cl_id,
+            n_clusters=B_cl,
+        )
+        tested_any |= am["tested"]
+        p_rmg[i_m] = am["pval"]
+        lfc_rmg[i_m] = np.nan_to_num(am["log2fc"], nan=0.0)
+        stratum_lfc[k] = am["log2fc"]
+        stratum_se[k] = am["se"]
+        stratum_df[k] = am["df_total"]
+        stratum_p[k] = am["pval"]
+        if compute_stratum_shrink:
+            stratum_lfc_s[k] = am["log2fc_shrunk"]
+            stratum_lfsr[k] = am["lfsr"]
+        gamma_k[i_m] = am["gamma"]
+        v_donor_k[i_m] = am["v_donor"]
+        if "tau2_trend" in am:
+            tau2_k[i_m] = am["tau2_trend"]
+        if np.any(am["tested"]):
+            k4_list.append(float(am["kappa4_donor"]))
+            geff_list.append(float(am["geff_ratio"]))
+            if block_mode_stratum == "none":
+                block_mode_stratum = am["block_mode"]
+        if Kv == 1:
+            am_single = am
+        if need_smooth_inf and "infl_cl" in am:
+            tm = am["tested"] & np.isfinite(am["v_prior_c"]) & (am["v_prior_c"] > 1e-20)
+            # Precision weighting (1 / (v_prior + v_gauge)) downweights noisy/1-donor tail strata cleanly
+            v_tot_k = np.maximum(am["v_prior_c"] + am["v_gauge_c"], 1e-12)
+            prec_k = np.where(tm, 1.0 / v_tot_k, 0.0)
+            bc_k = am["beta_c"]        # (q, G)
+            inf_k = am["infl_cl"]      # (q, B_cl, G)
+            vp_k = np.where(tm, am["v_prior_c"], 0.0)
+            vpe_k = np.where(tm, am["v_prior_eff_c"], 0.0)
+            vg_k = np.where(tm, am["v_gauge_c"], 0.0)
+            for r_i in range(R_s):
+                wp = float(mode_w_pos[r_i, i_m])
+                wn = float(mode_w_neg[r_i, i_m])
+                if wp > 0.0:
+                    wk = wp * prec_k
+                    W_pos[r_i] += wk
+                    B_pos[r_i] += wk[None, :] * bc_k
+                    Psi_pos[r_i] += wk[None, None, :] * inf_k
+                    Vp_pos[r_i] += (wk * wk) * vp_k
+                    Vpe_pos[r_i] += (wk * wk) * vpe_k
+                    Vg_pos[r_i] += (wk * wk) * vg_k
+                elif wn > 0.0:
+                    wk = wn * prec_k
+                    W_neg[r_i] += wk
+                    B_neg[r_i] += wk[None, :] * bc_k
+                    Psi_neg[r_i] += wk[None, None, :] * inf_k
+                    Vp_neg[r_i] += (wk * wk) * vp_k
+                    Vpe_neg[r_i] += (wk * wk) * vpe_k
+                    Vg_neg[r_i] += (wk * wk) * vg_k
+
+    # Step 3: Global test via joint stratum-blocked Firth QLF (zero synthetic direct-standardized pooling!)
+    res_glob = None
+    reference_measure_mode = "joint_stratum_blocked"
+    n_donors_used_global = int(np.sum(L_kd[val_k].sum(axis=0) > 0)) if Kv >= 1 else int(np.sum(L_kd.sum(axis=0) > 0))
+    if Kv == 1 and am_single is not None:
+        res_glob = am_single
+        reference_measure_mode = "single_stratum"
+    elif Kv >= 2:
+        k4_med = float(np.median(k4_list)) if k4_list else 0.0
+        geff_med = float(np.median(geff_list)) if geff_list else 1.0
+        res_glob = fit_joint_stratum_global(
+            val_k, st_all, gamma_k, v_donor_k, tau2_k, X, X0, X1,
+            block_id=block_id, block_mode_stratum=block_mode_stratum,
+            offset_dg=off_dg, weights_dg=wt_dg, lfc_threshold=float(lfc_threshold),
+            run_shrink=True, kappa4_prior=k4_med, geff_prior=geff_med, backend=b,
+        )
+        if res_glob is not None:
+            n_donors_used_global = int(res_glob["n_donors_used"])
+    if res_glob is None:
         warnings.warn(
             "No identifiable micro-stratum spans full donor design rank; "
             "falling back to unstandardized global donor counts for the global test.",
@@ -562,108 +739,69 @@ def de(
         k_g = np.ones(D, dtype=np.float64)
         r_g = np.where(L_g > 0, np.sum(rho_kd * (L_kd ** 2), axis=0) / np.maximum(L_g ** 2, 1e-30), 1.0)
         psi_g = np.mean(psi_kg, axis=0)
-        phi_cell_g = None
-
-    n_donors_used_global = int(np.sum(L_g > 0))
-    res_glob = fit_isocline_atom(
-        C_g, L_g, k_g, r_g, psi_g, X, X0, X1,
-        phi_cell_override=phi_cell_g,
-        block_id=block_id, offset_dg=off_dg, weights_dg=wt_dg,
-        lfc_threshold=float(lfc_threshold), run_shrink=True, warn_low_df=True, backend=b,
-    )
+        n_donors_used_global = int(np.sum(L_g > 0))
+        res_glob = fit_isocline_atom(
+            C_g, L_g, k_g, r_g, psi_g, X, X0, X1,
+            block_id=block_id, offset_dg=off_dg, weights_dg=wt_dg,
+            lfc_threshold=float(lfc_threshold), run_shrink=True, warn_low_df=True, backend=b,
+        )
     p_global = res_glob["pval"]
-    tested_any = res_glob["tested"].copy()
+    tested_any |= res_glob["tested"]
 
-    # Component 2: Exact Block-Schur Paired 2-Pole Firth-QLF Smooth Spectral Modes (O(G*D*p^2))
+    # Step 4: Smooth spectral modes via donor/block-clustered influence-function combination + EB moderation
     p_smooth = np.ones(G, dtype=np.float64)
     has_smooth = False
-    std_strata = np.where(pi_k > 1e-12)[0]
-    Ks = len(std_strata)
-    if mf["K_coarse_full"] is not None and Ks >= 3 and block_id is None:
-        Kc = mf["K_coarse_full"][np.ix_(std_strata, std_strata)]
-        dc = np.maximum(Kc.sum(axis=1), 1e-12)
-        Sc = Kc / np.sqrt(np.outer(dc, dc))
-        evals_c, evecs_c = np.linalg.eigh(Sc)
-        order = np.argsort(evals_c)[::-1]
-        evals_c, evecs_c = evals_c[order], evecs_c[:, order]
-        lam_c = np.maximum(0.0, 1.0 - evals_c[1:])
-        R_s = min(int(np.sum(lam_c < 0.95)), 6)
+    if need_smooth_inf:
+        p_cl_sm = min(p - (1 if block_mode_stratum == "fixed_schur" else 0), B_cl - 1)
+        df_cl_sm = max(float(B_cl - p_cl_sm), 1.0)
+        k4_med = float(np.median(k4_list)) if k4_list else 0.0
+        df_sm_vec = np.full(G, max(df_cl_sm / (1.0 + 0.5 * k4_med), 0.5), dtype=np.float64)
+        p_modes, w_modes = [], []
+        for r_i in range(R_s):
+            ok_g = (W_pos[r_i] > 1e-12) & (W_neg[r_i] > 1e-12)
+            if not np.any(ok_g):
+                continue
+            wp_g = W_pos[r_i, ok_g]
+            wn_g = W_neg[r_i, ok_g]
+            theta_r = B_pos[r_i][:, ok_g] / wp_g[None, :] - B_neg[r_i][:, ok_g] / wn_g[None, :]  # (q, Go)
+            psi_r = Psi_pos[r_i][:, :, ok_g] / wp_g[None, None, :] - Psi_neg[r_i][:, :, ok_g] / wn_g[None, None, :]  # (q, B_cl, Go)
+            v_pr = Vp_pos[r_i, ok_g] / (wp_g ** 2) + Vp_neg[r_i, ok_g] / (wn_g ** 2)
+            v_pr_eff = Vpe_pos[r_i, ok_g] / (wp_g ** 2) + Vpe_neg[r_i, ok_g] / (wn_g ** 2)
+            v_gg = Vg_pos[r_i, ok_g] / (wp_g ** 2) + Vg_neg[r_i, ok_g] / (wn_g ** 2)
+            v_clus = np.sum(psi_r * psi_r, axis=(0, 1)) / float(q)
+            s2_r = np.where(v_pr_eff > 1e-12 * np.maximum(v_pr, 1e-30), v_clus / np.maximum(v_pr_eff, 1e-30), np.nan)
+            eb_r = smyth_phipson_eb(s2_r, df_sm_vec[ok_g], robust=True)
+            v_tot = eb_r["s2_post"] * v_pr + v_gg
+            df_r = eb_r["df_total"]
+            pm = np.ones(G, dtype=np.float64)
+            if q == 1:
+                se_r = np.sqrt(np.maximum(v_tot, 1e-30))
+                if lfc_threshold > 0.0:
+                    tau_diff = 2.0 * float(lfc_threshold)
+                    al = np.abs(theta_r[0])
+                    pm[ok_g] = np.clip(stats.t.sf((al - tau_diff) / np.maximum(se_r, 1e-12), df_r) + stats.t.sf((al + tau_diff) / np.maximum(se_r, 1e-12), df_r), 0.0, 1.0)
+                else:
+                    pm[ok_g] = np.clip(2.0 * stats.t.sf(np.abs(theta_r[0]) / np.maximum(se_r, 1e-12), df_r), 0.0, 1.0)
+            else:
+                f_r = (np.sum(theta_r * theta_r, axis=0) / float(q)) / np.maximum(v_tot, 1e-30)
+                pm[ok_g] = np.clip(np.nan_to_num(stats.f.sf(np.maximum(f_r, 0.0), q, df_r), nan=1.0), 0.0, 1.0)
+            p_modes.append(pm)
+            w_modes.append(float(mode_simes_w[r_i]))
+        if p_modes:
+            has_smooth = True
+            p_smooth = combine_weighted_simes(np.vstack(p_modes), np.array(w_modes, dtype=np.float64))
 
-        if R_s > 0:
-            pi_s = pi_k[std_strata]
-            pi_s = pi_s / pi_s.sum()
-            Phi_raw = evecs_c[:, 1:1 + R_s] / np.sqrt(np.maximum(dc, 1e-12))[:, None]
-            # Canonicalize eigenvector signs for exact permutation invariance
-            m_idx = np.argmax(np.abs(Phi_raw), axis=0)
-            s_phi = np.sign(Phi_raw[m_idx, np.arange(Phi_raw.shape[1])])
-            Phi_raw = Phi_raw * np.where(s_phi == 0, 1.0, s_phi)[None, :]
-            p_modes, w_modes = [], []
-            for r_i in range(R_s):
-                v = Phi_raw[:, r_i].copy()
-                v -= np.sum(pi_s * v)
-                v_pos = np.maximum(v, 0.0) * pi_s
-                v_neg = np.maximum(-v, 0.0) * pi_s
-                if v_pos.sum() <= 1e-10 or v_neg.sum() <= 1e-10:
-                    continue
-                w_pos = np.zeros(K, dtype=np.float64); w_pos[std_strata] = v_pos / v_pos.sum()
-                w_neg = np.zeros(K, dtype=np.float64); w_neg[std_strata] = v_neg / v_neg.sum()
-                ap = build_standardized_atom(w_pos, C_kdg, L_kd, kappa_kd, rho_kd, psi_kg, X, return_phi_cell=True)
-                an = build_standardized_atom(w_neg, C_kdg, L_kd, kappa_kd, rho_kd, psi_kg, X, return_phi_cell=True)
-                if ap is None or an is None:
-                    continue
-                Cp, Lp, kp, rp, psip, phi_cell_p = ap
-                Cn, Ln, kn, rn, psin, phi_cell_n = an
-                res_m = fit_paired_isocline_atom(
-                    Cn, Cp, Ln, Lp, kn, kp, rn, rp, psin, psip, X, X0, X1,
-                    phi_cell_n_override=phi_cell_n, phi_cell_p_override=phi_cell_p,
-                    lfc_threshold=float(lfc_threshold), backend=b,
-                )
-                p_modes.append(res_m["pval"])
-                w_modes.append(1.0 / (1.0 + lam_c[r_i]))
-
-            if p_modes:
-                has_smooth = True
-                p_smooth = combine_weighted_simes(np.vstack(p_modes), np.array(w_modes, dtype=np.float64))
-
-    # Component 3: Fine Micro-Strata / Rare Niche DE (Weighted Simes)
-    val_k = np.where(valid_strata)[0]
+    # Step 5: Fine Micro-Strata / Rare Niche DE (Weighted Simes)
     p_rare = np.ones(G, dtype=np.float64)
     has_rare = False
     peak_lfc = res_glob["log2fc"].copy()
-
-    stratum_lfc = np.full((K, G), np.nan, dtype=np.float64)
-    stratum_se = np.full((K, G), np.nan, dtype=np.float64)
-    stratum_df = np.ones((K, G), dtype=np.float64)
-    stratum_p = np.ones((K, G), dtype=np.float64)
-    stratum_lfc_s = np.full((K, G), np.nan, dtype=np.float64) if compute_stratum_shrink else None
-    stratum_lfsr = np.full((K, G), np.nan, dtype=np.float64) if compute_stratum_shrink else None
-
-    if len(val_k) >= 1:
-        p_rmg = np.ones((len(val_k), G), dtype=np.float64)
-        lfc_rmg = np.zeros((len(val_k), G), dtype=np.float64)
-        for i_m, k in enumerate(val_k):
-            am = fit_isocline_atom(
-                C_kdg[k], L_kd[k], kappa_kd[k], rho_kd[k], psi_kg[k],
-                X, X0, X1, block_id=block_id, offset_dg=off_dg, weights_dg=wt_dg,
-                lfc_threshold=float(lfc_threshold), run_shrink=compute_stratum_shrink, backend=b,
-            )
-            tested_any |= am["tested"]
-            p_rmg[i_m] = am["pval"]
-            lfc_rmg[i_m] = np.nan_to_num(am["log2fc"], nan=0.0)
-            stratum_lfc[k] = am["log2fc"]
-            stratum_se[k] = am["se"]
-            stratum_df[k] = am["df_total"]
-            stratum_p[k] = am["pval"]
-            if compute_stratum_shrink:
-                stratum_lfc_s[k] = am["log2fc_shrunk"]
-                stratum_lfsr[k] = am["lfsr"]
-        if len(val_k) > 1:
-            has_rare = True
-            p_rare = combine_weighted_simes(p_rmg, weights=None)
-            best_r = np.argmin(p_rmg, axis=0)
-            best_r_p = p_rmg[best_r, np.arange(G)]
-            if q == 1:
-                peak_lfc = np.where(best_r_p < p_global, lfc_rmg[best_r, np.arange(G)], res_glob["log2fc"])
+    if Kv > 1:
+        has_rare = True
+        p_rare = combine_weighted_simes(p_rmg, weights=None)
+        best_r = np.argmin(p_rmg, axis=0)
+        best_r_p = p_rmg[best_r, np.arange(G)]
+        if q == 1:
+            peak_lfc = np.where(best_r_p < p_global, lfc_rmg[best_r, np.arange(G)], res_glob["log2fc"])
 
     active_p = [p_global]
     if has_smooth:
