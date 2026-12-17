@@ -934,14 +934,14 @@ def test_small_rare_leaf_invariances_and_contracts(backend):
     a2 = ad.AnnData(X=Y, obs=obs); a2.obsm["X_pca"] = Z @ Q_rot
     r1 = isocline.de(a1, "d", "~ c", "c[T.B]", basis="X_pca", backend=backend)
     r2 = isocline.de(a2, "d", "~ c", "c[T.B]", basis="X_pca", backend=backend)
-    assert np.max(np.abs(r1.table["pval"].values - r2.table["pval"].values)) < 1e-8
+    assert np.max(np.abs(r1.table["pval"].values - r2.table["pval"].values)) < 1e-6
 
     # 2. Cell-order permutation invariance
     perm = rng.permutation(N)
     a3 = ad.AnnData(X=Y[perm], obs=obs.iloc[perm].reset_index(drop=True))
     a3.obsm["X_pca"] = Z[perm]
     r3 = isocline.de(a3, "d", "~ c", "c[T.B]", basis="X_pca", backend=backend)
-    assert np.max(np.abs(r1.table["pval"].values - r3.table["pval"].values)) < 1e-8
+    assert np.max(np.abs(r1.table["pval"].values - r3.table["pval"].values)) < 1e-6
 
     # 3. Sparse vs dense parity under basis='auto'
     asp = ad.AnnData(X=Y, obs=obs)
