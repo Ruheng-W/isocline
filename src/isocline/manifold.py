@@ -168,7 +168,7 @@ def build_pure_graph_manifold(Z: np.ndarray, donor_idx: np.ndarray, D: int, X: n
             continue
         # Only accept a sub-min_split_cells leaf when the split isolates a clearly disjoint mode
         # (Ashman's D >= 6.0 along the split axis, i.e. 3x the textbook bimodality threshold of 2.0
-        # / >4 sigma separation), preventing noisy fringe peeling on continuous manifolds while
+        # / 6 sigma equal-variance separation), preventing noisy fringe peeling on continuous manifolds while
         # preserving isolated rare niches.
         if min(n0, n1) < min_split_cells:
             u_vec = c1 - c0
