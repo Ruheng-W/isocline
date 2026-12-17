@@ -1,6 +1,7 @@
-"""Hardware backends for Isocline: C++20/OpenMP (on-demand cached), optional CUDA/PyTorch, and NumPy."""
+"""Hardware backends for Isocline v0.2.0: prebuilt/cached C++17+OpenMP, optional CUDA, and chunked NumPy."""
 from __future__ import annotations
 import ctypes
+import glob
 import hashlib
 import os
 import shutil
@@ -12,6 +13,7 @@ import scipy.special as special
 
 _CPP_LIB = None
 _CPP_TRIED = False
+_NP_NB_TABLE = None
 
 
 def _find_cxx_compilers() -> list[str]:
@@ -40,6 +42,46 @@ def _cache_dir() -> str:
     return d
 
 
+def _configure_c_abi(lib):
+    c_dp = ctypes.POINTER(ctypes.c_double)
+    c_i32p = ctypes.POINTER(ctypes.c_int32)
+    c_i64p = ctypes.POINTER(ctypes.c_int64)
+    c_u8p = ctypes.POINTER(ctypes.c_uint8)
+    c_vp = ctypes.c_void_p
+
+    lib.solve_firth_qlf_c.argtypes = [
+        ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_u8p,
+    ]
+    lib.solve_block_firth_qlf_c.argtypes = [
+        ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        c_i32p, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_u8p,
+    ]
+    lib.expected_deviance_moments_c.argtypes = [
+        ctypes.c_int64, ctypes.c_int64, c_dp, c_dp, c_dp, c_dp, c_dp,
+    ]
+    lib.pairwise_shifts_c.argtypes = [
+        ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+        c_dp, c_dp, c_dp, c_dp, c_dp, c_i32p, c_dp, c_dp,
+    ]
+    lib.accumulate_csr_chunk_c.argtypes = [
+        ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int64,
+        ctypes.c_int, ctypes.c_int,
+        c_vp, c_vp, c_i64p, c_i32p, c_i32p,
+        c_dp, c_dp, c_dp, c_dp, c_i64p, c_dp,
+        c_i64p, c_i64p, c_i64p, c_i64p,
+    ]
+    lib.accumulate_psi_chunk_c.argtypes = [
+        ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int64,
+        ctypes.c_int, ctypes.c_int,
+        c_vp, c_vp, c_i64p, c_i32p, c_i32p, c_dp,
+        c_dp, c_dp, c_dp, c_i64p, c_dp,
+    ]
+    return lib
+
+
 def _load_cpp_lib():
     global _CPP_LIB, _CPP_TRIED
     if _CPP_TRIED:
@@ -47,8 +89,25 @@ def _load_cpp_lib():
     _CPP_TRIED = True
 
     here = os.path.dirname(os.path.abspath(__file__))
+
+    # 1. Prefer prebuilt native wheel extension (_native*.so / .pyd / .dylib) if shipped
+    for pat in ("_native*.so", "_native*.pyd", "_native*.dylib"):
+        matches = sorted(glob.glob(os.path.join(here, pat)))
+        for mp in matches:
+            try:
+                _CPP_LIB = _configure_c_abi(ctypes.CDLL(mp))
+                return _CPP_LIB
+            except OSError:
+                pass
+
+    # 2. On-demand cached C++17+OpenMP compile from bundled _core_cpp.cpp
     cpp_path = os.path.join(here, "_core_cpp.cpp")
     if not os.path.exists(cpp_path):
+        warnings.warn(
+            "Isocline native C++17 library not found; falling back to pure NumPy backend (slower).",
+            RuntimeWarning,
+            stacklevel=3,
+        )
         return None
 
     with open(cpp_path, "rb") as f:
@@ -57,29 +116,35 @@ def _load_cpp_lib():
     compilers = _find_cxx_compilers()
     cache = _cache_dir()
     so_path = None
+    last_err = None
 
     for cxx in compilers:
         cxx_tag = hashlib.sha256(cxx.encode("utf-8")).hexdigest()[:8]
-        cand_so = os.path.join(cache, f"libisocline_{src_hash}_{cxx_tag}.so")
+        cand_so = os.path.join(cache, f"libisocline_v020_{src_hash}_{cxx_tag}.so")
         if os.path.exists(cand_so):
             so_path = cand_so
             break
-        # Try OpenMP first, then graceful single-threaded C++20 (e.g. Apple clang++)
         tmp_so = f"{cand_so}.{os.getpid()}.tmp"
         compiled = False
-        # Include compiler's sibling ../lib as rpath only if it exists (handles conda/homebrew toolchains cleanly)
         cxx_dir = os.path.dirname(os.path.realpath(cxx))
         sib_lib = os.path.abspath(os.path.join(cxx_dir, "..", "lib"))
         rpath_flags = [f"-Wl,-rpath,{sib_lib}", f"-L{sib_lib}"] if os.path.isdir(sib_lib) else []
         for omp_flags in (["-fopenmp"], []):
-            cmd = [cxx, "-O3", "-std=c++20", *omp_flags, "-shared", "-fPIC", cpp_path, "-o", tmp_so, *rpath_flags]
+            cmd = [cxx, "-O3", "-std=c++17", *omp_flags, "-shared", "-fPIC", cpp_path, "-o", tmp_so, *rpath_flags]
             try:
                 subprocess.run(cmd, check=True, capture_output=True)
                 os.replace(tmp_so, cand_so)
                 so_path = cand_so
                 compiled = True
+                if not omp_flags:
+                    warnings.warn(
+                        f"Compiled Isocline C++17 engine with {os.path.basename(cxx)} without OpenMP (single-threaded).",
+                        RuntimeWarning,
+                        stacklevel=3,
+                    )
                 break
-            except Exception:
+            except Exception as exc:
+                last_err = exc
                 if os.path.exists(tmp_so):
                     try:
                         os.remove(tmp_so)
@@ -90,39 +155,18 @@ def _load_cpp_lib():
 
     if so_path and os.path.exists(so_path):
         try:
-            lib = ctypes.CDLL(so_path)
-            c_dbl_p = ctypes.POINTER(ctypes.c_double)
-            c_i32_p = ctypes.POINTER(ctypes.c_int32)
-            c_i64_p = ctypes.POINTER(ctypes.c_int64)
-
-            lib.solve_firth_qlf_c.argtypes = [
-                ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p,
-                c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p,
-            ]
-            lib.solve_paired_firth_qlf_c.argtypes = [
-                ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p,
-                c_dbl_p, c_dbl_p,
-                c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p,
-            ]
-            lib.expected_deviance_moments_c.argtypes = [
-                ctypes.c_int64, ctypes.c_int64, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p,
-            ]
-            lib.pairwise_shifts_c.argtypes = [
-                ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
-                c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_i32_p, c_dbl_p, c_dbl_p,
-            ]
-            lib.accumulate_csr_strata_c.argtypes = [
-                ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int64,
-                c_dbl_p, c_i32_p, c_i64_p, c_i32_p, c_i32_p, c_dbl_p,
-                c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_i64_p,
-            ]
-            _CPP_LIB = lib
+            _CPP_LIB = _configure_c_abi(ctypes.CDLL(so_path))
+            return _CPP_LIB
         except OSError as exc:
-            warnings.warn(f"Failed to load compiled Isocline C++ library ({exc}); using NumPy backend.", RuntimeWarning)
-            _CPP_LIB = None
-    return _CPP_LIB
+            last_err = exc
+
+    warnings.warn(
+        f"Isocline could not load/compile its C++17 engine ({last_err}); falling back to pure NumPy backend.",
+        RuntimeWarning,
+        stacklevel=3,
+    )
+    _CPP_LIB = None
+    return None
 
 
 def cuda_available() -> bool:
@@ -139,7 +183,7 @@ def resolve_backend(backend: str = "auto") -> str:
         return "cpp" if _load_cpp_lib() is not None else "numpy"
     if b == "cpp":
         if _load_cpp_lib() is None:
-            raise RuntimeError("C++20/OpenMP backend requested but could not compile/load libisocline.")
+            raise RuntimeError("C++17/OpenMP backend requested but could not compile/load native engine.")
         return "cpp"
     if b == "cuda":
         if not cuda_available():
@@ -151,27 +195,34 @@ def resolve_backend(backend: str = "auto") -> str:
 
 
 def _orthonormalize_design(X: np.ndarray, X0: np.ndarray):
-    """Exact block-QR orthonormalization X = Q @ R (X0 = Q0 @ R0) for condition number 1.0!
-
-    Guarantees exact invariance to arbitrary affine shifts (e.g. year 2019..2023 vs centered)
-    and extreme column rescalings (1e-12..1e+12) in 6-8 Newton iterations.
-    """
+    """Exact block-QR orthonormalization X = Q @ R (X0 = Q0 @ R0) for condition number 1.0."""
     D, p = X.shape
     p0 = X0.shape[1]
     X1 = X[:, p0:]
-    Q0, R0 = np.linalg.qr(X0, mode="reduced")
-    M01 = Q0.T @ X1
-    X1_orth = X1 - Q0 @ M01
-    Q1, R1 = np.linalg.qr(X1_orth, mode="reduced")
-    # Scale Q by sqrt(D) so columns have O(1) entry magnitudes matching natural log-rate units
     s = np.sqrt(float(D))
-    Q = np.hstack([Q0, Q1]) * s
-    Q0_s = Q[:, :p0]
-    R = np.zeros((p, p), dtype=np.float64)
-    R[:p0, :p0] = R0 / s
-    R[:p0, p0:] = M01 / s
-    R[p0:, p0:] = R1 / s
+    if p0 > 0:
+        Q0, R0 = np.linalg.qr(X0, mode="reduced")
+        M01 = Q0.T @ X1
+        X1_orth = X1 - Q0 @ M01
+        Q1, R1 = np.linalg.qr(X1_orth, mode="reduced")
+        Q = np.hstack([Q0, Q1]) * s
+        Q0_s = Q[:, :p0]
+        R = np.zeros((p, p), dtype=np.float64)
+        R[:p0, :p0] = R0 / s
+        R[:p0, p0:] = M01 / s
+        R[p0:, p0:] = R1 / s
+    else:
+        Q1, R1 = np.linalg.qr(X1, mode="reduced")
+        Q = Q1 * s
+        Q0_s = np.empty((D, 0), dtype=np.float64)
+        R = R1 / s
     return Q, Q0_s, R
+
+
+def _backtransform_cov(R_inv: np.ndarray, cov_gpp: np.ndarray) -> np.ndarray:
+    """Exact O(G * p^3) two-GEMM covariance back-transform R_inv @ Cov_g @ R_inv.T (replaces O(G * p^4) einsum!)."""
+    # cov_gpp has shape (G, p, p); R_inv has shape (p, p)
+    return (R_inv @ cov_gpp) @ R_inv.T
 
 
 def _nb_quasi_deviance_np(C, mu, kappa, phi):
@@ -184,8 +235,14 @@ def _nb_quasi_deviance_np(C, mu, kappa, phi):
     return np.maximum(0.0, 2.0 * (t1 - t2) / k_s)
 
 
-def solve_firth_qlf(C, L, k, phi, X, X0, max_iter: int = 25, backend: str = "auto"):
-    """Dispatch Full-p Heinze-Schemper Firth QLF IRLS with exact internal column scaling."""
+def solve_firth_qlf(
+    C, L, k, phi, X, X0,
+    max_iter: int = 25,
+    offset_dg: np.ndarray | None = None,
+    weights_dg: np.ndarray | None = None,
+    backend: str = "auto",
+):
+    """Dispatch Full-p Heinze-Schemper Firth QLF IRLS with block-QR scaling and optional offset/weights."""
     b = resolve_backend(backend)
     D, G = C.shape
     p = X.shape[1]
@@ -194,13 +251,16 @@ def solve_firth_qlf(C, L, k, phi, X, X0, max_iter: int = 25, backend: str = "aut
 
     if b == "cpp":
         lib = _load_cpp_lib()
-        c_dbl_p = ctypes.POINTER(ctypes.c_double)
+        c_dp = ctypes.POINTER(ctypes.c_double)
+        c_u8p = ctypes.POINTER(ctypes.c_uint8)
         Cc = np.ascontiguousarray(C, dtype=np.float64)
         Lc = np.ascontiguousarray(L, dtype=np.float64)
         kc = np.ascontiguousarray(k, dtype=np.float64)
         phic = np.ascontiguousarray(phi, dtype=np.float64)
         Xc = np.ascontiguousarray(Xs, dtype=np.float64)
         X0c = np.ascontiguousarray(X0s, dtype=np.float64)
+        off_c = np.ascontiguousarray(offset_dg, dtype=np.float64) if offset_dg is not None else None
+        wt_c = np.ascontiguousarray(weights_dg, dtype=np.float64) if weights_dg is not None else None
 
         beta_o = np.empty((p, G), dtype=np.float64)
         mu_o = np.empty((D, G), dtype=np.float64)
@@ -209,85 +269,96 @@ def solve_firth_qlf(C, L, k, phi, X, X0, max_iter: int = 25, backend: str = "aut
         finv_o = np.empty((G, p, p), dtype=np.float64)
         dev_o = np.empty((D, G), dtype=np.float64)
         dd_o = np.empty(G, dtype=np.float64)
+        conv_o = np.empty(G, dtype=np.uint8)
 
         lib.solve_firth_qlf_c(
             D, G, p, p0, max_iter,
-            Cc.ctypes.data_as(c_dbl_p), Lc.ctypes.data_as(c_dbl_p), kc.ctypes.data_as(c_dbl_p),
-            phic.ctypes.data_as(c_dbl_p), Xc.ctypes.data_as(c_dbl_p), X0c.ctypes.data_as(c_dbl_p),
-            beta_o.ctypes.data_as(c_dbl_p), mu_o.ctypes.data_as(c_dbl_p), w_o.ctypes.data_as(c_dbl_p),
-            h_o.ctypes.data_as(c_dbl_p), finv_o.ctypes.data_as(c_dbl_p), dev_o.ctypes.data_as(c_dbl_p),
-            dd_o.ctypes.data_as(c_dbl_p),
+            Cc.ctypes.data_as(c_dp), Lc.ctypes.data_as(c_dp), kc.ctypes.data_as(c_dp),
+            phic.ctypes.data_as(c_dp), Xc.ctypes.data_as(c_dp), X0c.ctypes.data_as(c_dp),
+            off_c.ctypes.data_as(c_dp) if off_c is not None else None,
+            wt_c.ctypes.data_as(c_dp) if wt_c is not None else None,
+            beta_o.ctypes.data_as(c_dp), mu_o.ctypes.data_as(c_dp), w_o.ctypes.data_as(c_dp),
+            h_o.ctypes.data_as(c_dp), finv_o.ctypes.data_as(c_dp), dev_o.ctypes.data_as(c_dp),
+            dd_o.ctypes.data_as(c_dp), conv_o.ctypes.data_as(c_u8p),
         )
-        res = {"beta": beta_o, "mu": mu_o, "w": w_o, "h": h_o, "Finv": finv_o, "dev": dev_o, "delta_D": dd_o}
+        res = {
+            "beta": beta_o, "mu": mu_o, "w": w_o, "h": h_o,
+            "Finv": finv_o, "dev": dev_o, "delta_D": dd_o, "converged": conv_o.astype(bool),
+        }
     elif b == "cuda":
-        res = _solve_firth_qlf_cuda(C, L, k, phi, Xs, X0s, max_iter)
+        res = _solve_firth_qlf_cuda(C, L, k, phi, Xs, X0s, max_iter, offset_dg, weights_dg)
     else:
-        res = _solve_firth_qlf_numpy(C, L, k, phi, Xs, X0s, max_iter)
+        res = _solve_firth_qlf_numpy(C, L, k, phi, Xs, X0s, max_iter, offset_dg, weights_dg)
 
-    # Transform beta and Finv back from orthonormal Q coordinates to original X coordinates via R^{-1}
     R_inv = np.linalg.solve(R_mat, np.eye(p, dtype=np.float64))
     res["beta"] = R_inv @ res["beta"]
-    res["Finv"] = np.einsum("ij,gjk,lk->gil", R_inv, res["Finv"], R_inv)
+    res["Finv"] = _backtransform_cov(R_inv, res["Finv"])
     return res
 
 
-def _solve_firth_qlf_numpy(C, L, k, phi, X, X0, max_iter: int = 25):
+def _solve_firth_qlf_numpy(C, L, k, phi, X, X0, max_iter: int = 25, offset_dg=None, weights_dg=None):
     D, G = C.shape
     p = X.shape[1]
     log_L = np.log(np.maximum(L, 1e-12))[:, None]
-    y0 = np.log((C + 0.5 * k[:, None]) / np.maximum(L, 1e-12)[:, None])
+    off = 0.0 if offset_dg is None else np.asarray(offset_dg, dtype=np.float64)
+    ow = 1.0 if weights_dg is None else np.maximum(np.asarray(weights_dg, dtype=np.float64), 0.0)
+    y0 = np.log((C + 0.5 * k[:, None]) / np.maximum(L, 1e-12)[:, None]) - off
 
     def _irls(X_fit):
         pf = X_fit.shape[1]
         beta = np.linalg.lstsq(X_fit, y0, rcond=None)[0]
+        conv = np.zeros(G, dtype=bool)
         for _ in range(max_iter):
-            eta = np.clip(log_L + X_fit @ beta, -25.0, 25.0)
+            eta = np.clip(log_L + off + X_fit @ beta, -25.0, 25.0)
             mu = np.exp(eta)
             denom = np.maximum(k[:, None] + phi * mu, 1e-12)
-            w = mu / denom
-            F_full = np.einsum("di,dj,dg->gij", X, X, w)
+            w = ow * (mu / denom)
+            F_full = np.einsum("di,dj,dg->gij", X, X, w, optimize=True)
             tr_f = np.maximum(1e-12 * np.trace(F_full, axis1=1, axis2=2) / p, 1e-15)
             F_full[:, np.arange(p), np.arange(p)] += tr_f[:, None]
             F_inv = np.linalg.inv(F_full)
-            h_full = np.clip(w * np.einsum("di,gij,dj->dg", X, F_inv, X), 0.0, 0.999)
-            score_d = (C - mu) / denom + 0.5 * h_full * (k[:, None] / denom)
+            h_full = np.clip(w * np.einsum("di,gij,dj->dg", X, F_inv, X, optimize=True), 0.0, 0.999)
+            score_d = ow * ((C - mu) / denom) + 0.5 * h_full * (k[:, None] / denom)
             if pf == p:
                 F_fit_inv = F_inv
             else:
-                F_fit = np.einsum("di,dj,dg->gij", X_fit, X_fit, w)
+                F_fit = np.einsum("di,dj,dg->gij", X_fit, X_fit, w, optimize=True)
                 tr_0 = np.maximum(1e-12 * np.trace(F_fit, axis1=1, axis2=2) / pf, 1e-15)
                 F_fit[:, np.arange(pf), np.arange(pf)] += tr_0[:, None]
                 F_fit_inv = np.linalg.inv(F_fit)
             grad = X_fit.T @ score_d
-            step = np.einsum("gij,jg->ig", F_fit_inv, grad)
+            step = np.einsum("gij,jg->ig", F_fit_inv, grad, optimize=True)
             ms = np.max(np.abs(step), axis=0, keepdims=True)
             damp = np.where(ms > 2.0, 2.0 / np.maximum(ms, 1e-12), 1.0)
-            beta = beta + step * damp
-            if float(np.max(np.abs(step * damp))) < 1e-10:
+            upd = step * damp
+            beta = beta + upd
+            conv = np.max(np.abs(upd), axis=0) < 1e-10
+            if bool(np.all(conv)):
                 break
-        eta = np.clip(log_L + X_fit @ beta, -25.0, 25.0)
+        eta = np.clip(log_L + off + X_fit @ beta, -25.0, 25.0)
         mu = np.exp(eta)
         denom = np.maximum(k[:, None] + phi * mu, 1e-12)
-        w = mu / denom
-        F_full = np.einsum("di,dj,dg->gij", X, X, w)
+        w = ow * (mu / denom)
+        F_full = np.einsum("di,dj,dg->gij", X, X, w, optimize=True)
         tr_f = np.maximum(1e-12 * np.trace(F_full, axis1=1, axis2=2) / p, 1e-15)
         F_full[:, np.arange(p), np.arange(p)] += tr_f[:, None]
         _, logdet = np.linalg.slogdet(F_full)
         F_inv = np.linalg.inv(F_full)
-        h_full = np.clip(w * np.einsum("di,gij,dj->dg", X, F_inv, X), 0.0, 0.999)
-        dev = _nb_quasi_deviance_np(C, mu, k[:, None], phi)
+        h_full = np.clip(w * np.einsum("di,gij,dj->dg", X, F_inv, X, optimize=True), 0.0, 0.999)
+        dev = ow * _nb_quasi_deviance_np(C, mu, k[:, None], phi)
         Dstar = np.sum(dev, axis=0) - logdet
-        return beta, mu, w, h_full, F_inv, dev, Dstar
+        return beta, mu, w, h_full, F_inv, dev, Dstar, conv
 
-    beta_f, mu_f, w_f, h_f, finv_f, dev_f, Dstar_f = _irls(X)
-    _, _, _, _, _, _, Dstar_0 = _irls(X0)
+    beta_f, mu_f, w_f, h_f, finv_f, dev_f, Dstar_f, cf = _irls(X)
+    _, _, _, _, _, _, Dstar_0, c0 = _irls(X0)
     return {
         "beta": beta_f, "mu": mu_f, "w": w_f, "h": h_f,
         "Finv": finv_f, "dev": dev_f, "delta_D": np.maximum(0.0, Dstar_0 - Dstar_f),
+        "converged": cf & c0,
     }
 
 
-def _solve_firth_qlf_cuda(C, L, k, phi, X, X0, max_iter: int = 25):
+def _solve_firth_qlf_cuda(C, L, k, phi, X, X0, max_iter: int = 25, offset_dg=None, weights_dg=None):
     import torch
     dev = torch.device("cuda")
     D, G = C.shape
@@ -312,6 +383,7 @@ def _solve_firth_qlf_cuda(C, L, k, phi, X, X0, max_iter: int = 25):
     finv_o = np.empty((G, p, p), dtype=np.float64)
     dev_o = np.empty((D, G), dtype=np.float64)
     dd_o = np.empty(G, dtype=np.float64)
+    conv_o = np.empty(G, dtype=bool)
 
     def _dev_t(Ct, mut, kt_col, phit):
         mu_s = torch.clamp(mut, min=1e-12)
@@ -322,21 +394,22 @@ def _solve_firth_qlf_cuda(C, L, k, phi, X, X0, max_iter: int = 25):
         t2 = (Ct + r) * torch.log((Ct + r) / (mu_s + r))
         return torch.clamp(2.0 * (t1 - t2) / k_s, min=0.0)
 
-    def _irls_t(Ct, phit, X_fit, pinv_fit, eye_fit):
+    def _irls_t(Ct, phit, offt, owt, X_fit, pinv_fit, eye_fit):
         pf = X_fit.shape[1]
-        y0 = torch.log((Ct + 0.5 * kt.unsqueeze(1)) / Lt.unsqueeze(1))
+        y0 = torch.log((Ct + 0.5 * kt.unsqueeze(1)) / Lt.unsqueeze(1)) - offt
         beta = pinv_fit @ y0
+        conv = torch.zeros(Ct.shape[1], dtype=torch.bool, device=dev)
         for _ in range(max_iter):
-            eta = torch.clamp(log_Lt + X_fit @ beta, -25.0, 25.0)
+            eta = torch.clamp(log_Lt + offt + X_fit @ beta, -25.0, 25.0)
             mu = torch.exp(eta)
             denom = torch.clamp(kt.unsqueeze(1) + phit * mu, min=1e-12)
-            w = mu / denom
+            w = owt * (mu / denom)
             F_full = torch.einsum("di,dj,dg->gij", Xt, Xt, w)
             tr_f = torch.clamp(1e-12 * torch.diagonal(F_full, dim1=1, dim2=2).sum(dim=1) / p, min=1e-15)
             F_full = F_full + tr_f[:, None, None] * eye_p
             F_inv = torch.linalg.inv(F_full)
             h_full = torch.clamp(w * torch.einsum("di,gij,dj->dg", Xt, F_inv, Xt), 0.0, 0.999)
-            score_d = (Ct - mu) / denom + 0.5 * h_full * (kt.unsqueeze(1) / denom)
+            score_d = owt * ((Ct - mu) / denom) + 0.5 * h_full * (kt.unsqueeze(1) / denom)
             if pf == p:
                 F_fit_inv = F_inv
             else:
@@ -348,30 +421,34 @@ def _solve_firth_qlf_cuda(C, L, k, phi, X, X0, max_iter: int = 25):
             step = torch.einsum("gij,jg->ig", F_fit_inv, grad)
             ms = torch.max(torch.abs(step), dim=0, keepdim=True).values
             damp = torch.where(ms > 2.0, 2.0 / torch.clamp(ms, min=1e-12), torch.ones_like(ms))
-            beta = beta + step * damp
-            if float(torch.max(torch.abs(step * damp)).item()) < 1e-10:
+            upd = step * damp
+            beta = beta + upd
+            conv = torch.max(torch.abs(upd), dim=0).values < 1e-10
+            if bool(torch.all(conv).item()):
                 break
-        eta = torch.clamp(log_Lt + X_fit @ beta, -25.0, 25.0)
+        eta = torch.clamp(log_Lt + offt + X_fit @ beta, -25.0, 25.0)
         mu = torch.exp(eta)
         denom = torch.clamp(kt.unsqueeze(1) + phit * mu, min=1e-12)
-        w = mu / denom
+        w = owt * (mu / denom)
         F_full = torch.einsum("di,dj,dg->gij", Xt, Xt, w)
         tr_f = torch.clamp(1e-12 * torch.diagonal(F_full, dim1=1, dim2=2).sum(dim=1) / p, min=1e-15)
         F_full = F_full + tr_f[:, None, None] * eye_p
         _, logdet = torch.linalg.slogdet(F_full)
         F_inv = torch.linalg.inv(F_full)
         h_full = torch.clamp(w * torch.einsum("di,gij,dj->dg", Xt, F_inv, Xt), 0.0, 0.999)
-        dv = _dev_t(Ct, mu, kt.unsqueeze(1), phit)
+        dv = owt * _dev_t(Ct, mu, kt.unsqueeze(1), phit)
         Dstar = torch.sum(dv, dim=0) - logdet
-        return beta, mu, w, h_full, F_inv, dv, Dstar
+        return beta, mu, w, h_full, F_inv, dv, Dstar, conv
 
     with torch.no_grad():
         for s in range(0, G, blk):
             e = min(G, s + blk)
             Ct = torch.as_tensor(C[:, s:e], dtype=torch.float64, device=dev)
             phit = torch.as_tensor(phi[:, s:e], dtype=torch.float64, device=dev)
-            bf, muf, wf, hf, finvf, dvf, dsf = _irls_t(Ct, phit, Xt, pinv_X, eye_p)
-            _, _, _, _, _, _, ds0 = _irls_t(Ct, phit, X0t, pinv_X0, eye_p0)
+            offt = torch.as_tensor(offset_dg[:, s:e], dtype=torch.float64, device=dev) if offset_dg is not None else torch.zeros_like(Ct)
+            owt = torch.clamp(torch.as_tensor(weights_dg[:, s:e], dtype=torch.float64, device=dev), min=0.0) if weights_dg is not None else torch.ones_like(Ct)
+            bf, muf, wf, hf, finvf, dvf, dsf, cf = _irls_t(Ct, phit, offt, owt, Xt, pinv_X, eye_p)
+            _, _, _, _, _, _, ds0, c0 = _irls_t(Ct, phit, offt, owt, X0t, pinv_X0, eye_p0)
             beta_o[:, s:e] = bf.cpu().numpy()
             mu_o[:, s:e] = muf.cpu().numpy()
             w_o[:, s:e] = wf.cpu().numpy()
@@ -379,147 +456,283 @@ def _solve_firth_qlf_cuda(C, L, k, phi, X, X0, max_iter: int = 25):
             finv_o[s:e] = finvf.cpu().numpy()
             dev_o[:, s:e] = dvf.cpu().numpy()
             dd_o[s:e] = torch.clamp(ds0 - dsf, min=0.0).cpu().numpy()
+            conv_o[s:e] = (cf & c0).cpu().numpy()
 
-    return {"beta": beta_o, "mu": mu_o, "w": w_o, "h": h_o, "Finv": finv_o, "dev": dev_o, "delta_D": dd_o}
+    return {"beta": beta_o, "mu": mu_o, "w": w_o, "h": h_o, "Finv": finv_o, "dev": dev_o, "delta_D": dd_o, "converged": conv_o}
 
 
-def solve_paired_firth_qlf(Cn, Cp, Ln, Lp, kn, kp, phin, phip, X, X0, max_iter: int = 25, backend: str = "auto"):
-    """Exact Block-Schur Paired 2-Pole Firth QLF (O(G * D * p^2) block-Schur paired solver).."""
+def solve_block_firth_qlf(
+    C, L, k, phi, X, X0, block_id: np.ndarray,
+    max_iter: int = 25,
+    offset_dg: np.ndarray | None = None,
+    weights_dg: np.ndarray | None = None,
+    backend: str = "auto",
+):
+    """Exact O(G * D * p^2) Generalized Block-Schur Firth QLF for arbitrary block sizes m_b >= 1."""
     b = resolve_backend(backend)
-    D, G = Cn.shape
+    D, G = C.shape
     p = X.shape[1]
     p0 = X0.shape[1]
-    Xs, X0s, R_mat = _orthonormalize_design(X, X0)
+    bid = np.ascontiguousarray(block_id, dtype=np.int32)
+    B = int(np.max(bid)) + 1
+
+    # Block-center X before block-QR so QR columns are orthogonal to block intercepts!
+    X_bc = X.copy()
+    for blk_i in range(B):
+        mb = (bid == blk_i)
+        if np.any(mb):
+            X_bc[mb] -= X_bc[mb].mean(axis=0, keepdims=True)
+    X0_bc = X_bc[:, :p0]
+    Xs, X0s, R_mat = _orthonormalize_design(X_bc, X0_bc)
 
     if b == "cpp" or (b == "cuda" and _load_cpp_lib() is not None):
         lib = _load_cpp_lib()
-        c_dbl_p = ctypes.POINTER(ctypes.c_double)
-        Cnc = np.ascontiguousarray(Cn, dtype=np.float64)
-        Cpc = np.ascontiguousarray(Cp, dtype=np.float64)
-        Lnc = np.ascontiguousarray(Ln, dtype=np.float64)
-        Lpc = np.ascontiguousarray(Lp, dtype=np.float64)
-        knc = np.ascontiguousarray(kn, dtype=np.float64)
-        kpc = np.ascontiguousarray(kp, dtype=np.float64)
-        phinc = np.ascontiguousarray(phin, dtype=np.float64)
-        phipc = np.ascontiguousarray(phip, dtype=np.float64)
+        c_dp = ctypes.POINTER(ctypes.c_double)
+        c_i32p = ctypes.POINTER(ctypes.c_int32)
+        c_u8p = ctypes.POINTER(ctypes.c_uint8)
+        Cc = np.ascontiguousarray(C, dtype=np.float64)
+        Lc = np.ascontiguousarray(L, dtype=np.float64)
+        kc = np.ascontiguousarray(k, dtype=np.float64)
+        phic = np.ascontiguousarray(phi, dtype=np.float64)
         Xc = np.ascontiguousarray(Xs, dtype=np.float64)
-        X0c = np.ascontiguousarray(X0s, dtype=np.float64)
+        X0c = np.ascontiguousarray(X0s, dtype=np.float64) if p0 > 0 else None
+        off_c = np.ascontiguousarray(offset_dg, dtype=np.float64) if offset_dg is not None else None
+        wt_c = np.ascontiguousarray(weights_dg, dtype=np.float64) if weights_dg is not None else None
 
         beta_o = np.empty((p, G), dtype=np.float64)
-        mun_o = np.empty((D, G), dtype=np.float64)
-        mup_o = np.empty((D, G), dtype=np.float64)
-        wpair_o = np.empty((D, G), dtype=np.float64)
-        hn_o = np.empty((D, G), dtype=np.float64)
-        hp_o = np.empty((D, G), dtype=np.float64)
+        mu_o = np.empty((D, G), dtype=np.float64)
+        w_o = np.empty((D, G), dtype=np.float64)
+        h_o = np.empty((D, G), dtype=np.float64)
         sinv_o = np.empty((G, p, p), dtype=np.float64)
-        devn_o = np.empty((D, G), dtype=np.float64)
-        devp_o = np.empty((D, G), dtype=np.float64)
+        dev_o = np.empty((D, G), dtype=np.float64)
         dd_o = np.empty(G, dtype=np.float64)
+        conv_o = np.empty(G, dtype=np.uint8)
 
-        lib.solve_paired_firth_qlf_c(
-            D, G, p, p0, max_iter,
-            Cnc.ctypes.data_as(c_dbl_p), Cpc.ctypes.data_as(c_dbl_p),
-            Lnc.ctypes.data_as(c_dbl_p), Lpc.ctypes.data_as(c_dbl_p),
-            knc.ctypes.data_as(c_dbl_p), kpc.ctypes.data_as(c_dbl_p),
-            phinc.ctypes.data_as(c_dbl_p), phipc.ctypes.data_as(c_dbl_p),
-            Xc.ctypes.data_as(c_dbl_p), X0c.ctypes.data_as(c_dbl_p),
-            beta_o.ctypes.data_as(c_dbl_p), mun_o.ctypes.data_as(c_dbl_p), mup_o.ctypes.data_as(c_dbl_p),
-            wpair_o.ctypes.data_as(c_dbl_p), hn_o.ctypes.data_as(c_dbl_p), hp_o.ctypes.data_as(c_dbl_p),
-            sinv_o.ctypes.data_as(c_dbl_p), devn_o.ctypes.data_as(c_dbl_p), devp_o.ctypes.data_as(c_dbl_p),
-            dd_o.ctypes.data_as(c_dbl_p),
+        lib.solve_block_firth_qlf_c(
+            D, G, B, p, p0, max_iter,
+            bid.ctypes.data_as(c_i32p),
+            Cc.ctypes.data_as(c_dp), Lc.ctypes.data_as(c_dp), kc.ctypes.data_as(c_dp),
+            phic.ctypes.data_as(c_dp), Xc.ctypes.data_as(c_dp),
+            X0c.ctypes.data_as(c_dp) if X0c is not None else None,
+            off_c.ctypes.data_as(c_dp) if off_c is not None else None,
+            wt_c.ctypes.data_as(c_dp) if wt_c is not None else None,
+            beta_o.ctypes.data_as(c_dp), mu_o.ctypes.data_as(c_dp), w_o.ctypes.data_as(c_dp),
+            h_o.ctypes.data_as(c_dp), sinv_o.ctypes.data_as(c_dp), dev_o.ctypes.data_as(c_dp),
+            dd_o.ctypes.data_as(c_dp), conv_o.ctypes.data_as(c_u8p),
         )
         res = {
-            "beta": beta_o, "mu_n": mun_o, "mu_p": mup_o, "w_pair": wpair_o,
-            "h_n": hn_o, "h_p": hp_o, "Sinv": sinv_o, "dev_n": devn_o, "dev_p": devp_o, "delta_D": dd_o,
+            "beta": beta_o, "mu": mu_o, "w": w_o, "h": h_o,
+            "Finv": sinv_o, "dev": dev_o, "delta_D": dd_o, "converged": conv_o.astype(bool),
         }
     else:
-        res = _solve_paired_firth_qlf_numpy(Cn, Cp, Ln, Lp, kn, kp, phin, phip, Xs, X0s, max_iter)
+        res = _solve_block_firth_qlf_numpy(C, L, k, phi, Xs, X0s, bid, B, max_iter, offset_dg, weights_dg)
 
     R_inv = np.linalg.solve(R_mat, np.eye(p, dtype=np.float64))
     res["beta"] = R_inv @ res["beta"]
-    res["Sinv"] = np.einsum("ij,gjk,lk->gil", R_inv, res["Sinv"], R_inv)
+    res["Finv"] = _backtransform_cov(R_inv, res["Finv"])
     return res
 
 
-def _solve_paired_firth_qlf_numpy(Cn, Cp, Ln, Lp, kn, kp, phin, phip, X, X0, max_iter: int = 25):
-    """Exact NumPy fallback for Block-Schur Paired 2-Pole Firth QLF."""
-    D, G = Cn.shape
+def _solve_block_firth_qlf_numpy(C, L, k, phi, X, X0, bid, B, max_iter=25, offset_dg=None, weights_dg=None):
+    D, G = C.shape
     p = X.shape[1]
-    logLn = np.log(np.maximum(Ln, 1e-12))[:, None]
-    logLp = np.log(np.maximum(Lp, 1e-12))[:, None]
-    yn0 = np.log((Cn + 0.5 * kn[:, None]) / np.maximum(Ln, 1e-12)[:, None])
-    yp0 = np.log((Cp + 0.5 * kp[:, None]) / np.maximum(Lp, 1e-12)[:, None])
-    ydiff = yp0 - yn0
+    log_L = np.log(np.maximum(L, 1e-12))[:, None]
+    off = 0.0 if offset_dg is None else np.asarray(offset_dg, dtype=np.float64)
+    ow = 1.0 if weights_dg is None else np.maximum(np.asarray(weights_dg, dtype=np.float64), 0.0)
+    y0 = np.log((C + 0.5 * k[:, None]) / np.maximum(L, 1e-12)[:, None]) - off
+    # Indicator matrix B_ind (B, D)
+    B_ind = np.zeros((B, D), dtype=np.float64)
+    B_ind[bid, np.arange(D)] = 1.0
+    b_cnt = np.maximum(B_ind.sum(axis=1, keepdims=True), 1.0)
 
     def _run(Xf):
         pf = Xf.shape[1]
-        alpha = yn0.copy()
-        beta = np.linalg.lstsq(Xf, ydiff, rcond=None)[0]
+        alpha = (B_ind @ y0) / b_cnt
+        beta = np.linalg.lstsq(Xf, y0 - alpha[bid], rcond=None)[0] if pf > 0 else np.empty((0, G))
+        conv = np.zeros(G, dtype=bool)
         for _ in range(max_iter):
-            xb = Xf @ beta
-            mn = np.exp(np.clip(logLn + alpha, -25.0, 25.0))
-            mp = np.exp(np.clip(logLp + alpha + xb, -25.0, 25.0))
-            dn = np.maximum(kn[:, None] + phin * mn, 1e-12)
-            dp = np.maximum(kp[:, None] + phip * mp, 1e-12)
-            wn = mn / dn; wp = mp / dp
-            Ad = np.maximum(wn + wp, 1e-15)
-            wpr = (wn * wp) / Ad
-            rn = wn / Ad; rp = wp / Ad
-            S_full = np.einsum("di,dj,dg->gij", X, X, wpr)
+            xb = (Xf @ beta) if pf > 0 else 0.0
+            eta = np.clip(log_L + off + alpha[bid] + xb, -25.0, 25.0)
+            mu = np.exp(eta)
+            denom = np.maximum(k[:, None] + phi * mu, 1e-12)
+            w = ow * (mu / denom)
+            A_b = np.maximum(B_ind @ w, 1e-15)  # (B, G)
+            # Block-weighted means xbar_full (B, G, p)
+            xbar = np.einsum("bd,dg,di->bgi", B_ind, w, X, optimize=True) / A_b[:, :, None]
+            xt = X[:, None, :] - xbar[bid]  # (D, G, p)
+            S_full = np.einsum("dg,dgi,dgj->gij", w, xt, xt, optimize=True)
             tr_f = np.maximum(1e-12 * np.trace(S_full, axis1=1, axis2=2) / p, 1e-15)
             S_full[:, np.arange(p), np.arange(p)] += tr_f[:, None]
             S_inv = np.linalg.inv(S_full)
-            if pf == p:
-                Sfit_inv = S_inv
+            qf = np.einsum("dgi,gij,dgj->dg", xt, S_inv, xt, optimize=True)
+            h_full = np.clip(w / A_b[bid] + w * qf, 0.0, 0.999)
+            sc = ow * ((C - mu) / denom) + 0.5 * h_full * (k[:, None] / denom)
+            sum_sc = B_ind @ sc
+            if pf > 0:
+                if pf == p:
+                    xt_f, Sfit_inv = xt, S_inv
+                else:
+                    xbar_f = np.einsum("bd,dg,di->bgi", B_ind, w, Xf, optimize=True) / A_b[:, :, None]
+                    xt_f = Xf[:, None, :] - xbar_f[bid]
+                    S_n = np.einsum("dg,dgi,dgj->gij", w, xt_f, xt_f, optimize=True)
+                    tr_0 = np.maximum(1e-12 * np.trace(S_n, axis1=1, axis2=2) / pf, 1e-15)
+                    S_n[:, np.arange(pf), np.arange(pf)] += tr_0[:, None]
+                    Sfit_inv = np.linalg.inv(S_n)
+                grad_b = np.einsum("dgi,dg->ig", xt_f, sc, optimize=True)
+                step_b = np.einsum("gij,jg->ig", Sfit_inv, grad_b, optimize=True)
+                sum_wxb = B_ind @ (w * (Xf @ step_b))
+                max_s = np.max(np.abs(step_b), axis=0, keepdims=True)
             else:
-                S_n = np.einsum("di,dj,dg->gij", Xf, Xf, wpr)
-                tr_0 = np.maximum(1e-12 * np.trace(S_n, axis1=1, axis2=2) / pf, 1e-15)
-                S_n[:, np.arange(pf), np.arange(pf)] += tr_0[:, None]
-                Sfit_inv = np.linalg.inv(S_n)
-            qf = np.einsum("di,gij,dj->dg", X, S_inv, X)
-            hn = np.clip(rn + wpr * rp * qf, 0.0, 0.999)
-            hp = np.clip(rp + wpr * rn * qf, 0.0, 0.999)
-            sc_n = (Cn - mn) / dn + 0.5 * hn * (kn[:, None] / dn)
-            sc_p = (Cp - mp) / dp + 0.5 * hp * (kp[:, None] / dp)
-            grad_a = sc_n + sc_p
-            grad_b = Xf.T @ (rn * sc_p - rp * sc_n)
-            step_b = np.einsum("gij,jg->ig", Sfit_inv, grad_b)
-            step_a = (grad_a - wp * (Xf @ step_b)) / Ad
-            mtot = np.maximum(np.max(np.abs(step_b), axis=0, keepdims=True), np.max(np.abs(step_a), axis=0, keepdims=True))
+                step_b = np.empty((0, G))
+                sum_wxb = 0.0
+                max_s = np.zeros((1, G))
+            step_a = (sum_sc - sum_wxb) / A_b
+            mtot = np.maximum(max_s, np.max(np.abs(step_a), axis=0, keepdims=True))
             damp = np.where(mtot > 2.0, 2.0 / np.maximum(mtot, 1e-12), 1.0)
-            beta = beta + step_b * damp
+            if pf > 0:
+                beta = beta + step_b * damp
             alpha = alpha + step_a * damp
-            if float(np.max(mtot * damp)) < 1e-10:
+            conv = (mtot[0] * damp[0]) < 1e-10
+            if bool(np.all(conv)):
                 break
-        xb = Xf @ beta
-        mn = np.exp(np.clip(logLn + alpha, -25.0, 25.0))
-        mp = np.exp(np.clip(logLp + alpha + xb, -25.0, 25.0))
-        dn = np.maximum(kn[:, None] + phin * mn, 1e-12)
-        dp = np.maximum(kp[:, None] + phip * mp, 1e-12)
-        wn = mn / dn; wp = mp / dp
-        Ad = np.maximum(wn + wp, 1e-15)
-        wpr = (wn * wp) / Ad
-        rn = wn / Ad; rp = wp / Ad
-        S_full = np.einsum("di,dj,dg->gij", X, X, wpr)
+        xb = (Xf @ beta) if pf > 0 else 0.0
+        eta = np.clip(log_L + off + alpha[bid] + xb, -25.0, 25.0)
+        mu = np.exp(eta)
+        denom = np.maximum(k[:, None] + phi * mu, 1e-12)
+        w = ow * (mu / denom)
+        A_b = np.maximum(B_ind @ w, 1e-15)
+        xbar = np.einsum("bd,dg,di->bgi", B_ind, w, X, optimize=True) / A_b[:, :, None]
+        xt = X[:, None, :] - xbar[bid]
+        S_full = np.einsum("dg,dgi,dgj->gij", w, xt, xt, optimize=True)
         tr_f = np.maximum(1e-12 * np.trace(S_full, axis1=1, axis2=2) / p, 1e-15)
         S_full[:, np.arange(p), np.arange(p)] += tr_f[:, None]
         _, ld_S = np.linalg.slogdet(S_full)
         S_inv = np.linalg.inv(S_full)
-        qf = np.einsum("di,gij,dj->dg", X, S_inv, X)
-        hn = np.clip(rn + wpr * rp * qf, 0.0, 0.999)
-        hp = np.clip(rp + wpr * rn * qf, 0.0, 0.999)
-        dvn = _nb_quasi_deviance_np(Cn, mn, kn[:, None], phin)
-        dvp = _nb_quasi_deviance_np(Cp, mp, kp[:, None], phip)
-        Dstar = np.sum(dvn + dvp, axis=0) - (np.sum(np.log(Ad), axis=0) + ld_S)
-        return beta, mn, mp, wpr, hn, hp, S_inv, dvn, dvp, Dstar
+        qf = np.einsum("dgi,gij,dgj->dg", xt, S_inv, xt, optimize=True)
+        h_full = np.clip(w / A_b[bid] + w * qf, 0.0, 0.999)
+        dev = ow * _nb_quasi_deviance_np(C, mu, k[:, None], phi)
+        Dstar = np.sum(dev, axis=0) - (np.sum(np.log(A_b), axis=0) + ld_S)
+        return beta, mu, w, h_full, S_inv, dev, Dstar, conv
 
-    bf, mn, mp, wpr, hn, hp, sinv, dvn, dvp, ds_f = _run(X)
-    _, _, _, _, _, _, _, _, _, ds_0 = _run(X0)
+    bf, muf, wf, hf, sinvf, devf, dsf, cf = _run(X)
+    _, _, _, _, _, _, ds0, c0 = _run(X0)
     return {
-        "beta": bf, "mu_n": mn, "mu_p": mp, "w_pair": wpr,
-        "h_n": hn, "h_p": hp, "Sinv": sinv, "dev_n": dvn, "dev_p": dvp,
-        "delta_D": np.maximum(0.0, ds_0 - ds_f),
+        "beta": bf, "mu": muf, "w": wf, "h": hf, "Finv": sinvf,
+        "dev": devf, "delta_D": np.maximum(0.0, ds0 - dsf), "converged": cf & c0,
     }
+
+
+def solve_paired_firth_qlf(Cn, Cp, Ln, Lp, kn, kp, phin, phip, X, X0, max_iter: int = 25, backend: str = "auto"):
+    """Exact Block-Schur Paired 2-Pole Firth QLF (delegates cleanly to generalized solve_block_firth_qlf!)."""
+    Db, G = Cn.shape
+    p = X.shape[1]
+    p0 = X0.shape[1]
+    C_2 = np.vstack([Cn, Cp])
+    L_2 = np.concatenate([Ln, Lp])
+    k_2 = np.concatenate([kn, kp])
+    phi_2 = np.vstack([phin, phip])
+    # Pole indicator: neg pole has X_row = 0, pos pole has X_row = X[d] -> identical to 2-pole model!
+    X_2 = np.vstack([-0.5 * X, 0.5 * X])
+    X0_2 = np.vstack([-0.5 * X0, 0.5 * X0])
+    bid = np.concatenate([np.arange(Db, dtype=np.int32), np.arange(Db, dtype=np.int32)])
+    res = solve_block_firth_qlf(C_2, L_2, k_2, phi_2, X_2, X0_2, bid, max_iter=max_iter, backend=backend)
+    wn = res["w"][:Db]
+    wp = res["w"][Db:]
+    w_pair = (wn * wp) / np.maximum(wn + wp, 1e-15)
+    return {
+        "beta": res["beta"],
+        "mu_n": res["mu"][:Db], "mu_p": res["mu"][Db:],
+        "w_pair": w_pair,
+        "h_n": res["h"][:Db], "h_p": res["h"][Db:],
+        "Sinv": res["Finv"],
+        "dev_n": res["dev"][:Db], "dev_p": res["dev"][Db:],
+        "delta_D": res["delta_D"],
+        "converged": res["converged"],
+    }
+
+
+def _build_np_nb_table():
+    """Build exact 121 x 81 continuous NB deviance-moment table matching C++17 NbMomentsTable."""
+    global _NP_NB_TABLE
+    if _NP_NB_TABLE is not None:
+        return _NP_NB_TABLE
+    lm_grid = np.linspace(-6.0, 6.0, 121)
+    lp_grid = np.linspace(-6.0, 2.0, 81)
+    gl_x, gl_w = np.polynomial.legendre.leggauss(32)
+    logE = np.empty((len(lm_grid), len(lp_grid)), dtype=np.float64)
+    logV = np.empty((len(lm_grid), len(lp_grid)), dtype=np.float64)
+    ks_atom = np.arange(33, dtype=np.float64)
+
+    for i, lm in enumerate(lm_grid):
+        mu = 10.0 ** lm
+        for j, lp in enumerate(lp_grid):
+            ph = 10.0 ** lp
+            r = 1.0 / ph
+            sd = np.sqrt(mu + ph * mu * mu)
+            log_p = -np.log1p(mu / r)
+            log_q = -np.log1p(r / mu)
+            lg_r = float(special.gammaln(r))
+            if sd <= 45.0:
+                # Heavy-tailed NB (r < 1) decays like q^k with rate -log(q) ~ r/mu; cover >= 1e-14 tail!
+                tail_sd = 35.0 if r < 2.0 else 14.0
+                k_lo = max(0, int(np.floor(mu - 14.0 * sd)) - 5)
+                k_hi = int(np.ceil(mu + tail_sd * sd)) + 50
+                ks = np.arange(k_lo, max(k_hi, k_lo + 2), dtype=np.float64)
+                lpmf = special.gammaln(ks + r) - lg_r - special.gammaln(ks + 1.0) + r * log_p + ks * log_q
+                pmf = np.exp(np.clip(lpmf, -700.0, 0.0))
+                t1 = np.where(ks > 0, ks * np.log(np.maximum(ks, 1e-300) / mu), 0.0)
+                t2 = (ks + r) * np.log((ks + r) / (mu + r))
+                dv = np.maximum(0.0, 2.0 * (t1 - t2))
+                mass = float(pmf.sum())
+                e1 = float((pmf * dv).sum()) / max(mass, 1e-30)
+                e2 = float((pmf * dv * dv).sum()) / max(mass, 1e-30)
+            else:
+                lpmf_a = special.gammaln(ks_atom + r) - lg_r - special.gammaln(ks_atom + 1.0) + r * log_p + ks_atom * log_q
+                pmf_a = np.exp(np.clip(lpmf_a, -700.0, 0.0))
+                t1_a = np.where(ks_atom > 0, ks_atom * np.log(np.maximum(ks_atom, 1e-300) / mu), 0.0)
+                dv_a = np.maximum(0.0, 2.0 * (t1_a - (ks_atom + r) * np.log((ks_atom + r) / (mu + r))))
+                e1 = float((pmf_a * dv_a).sum())
+                e2 = float((pmf_a * dv_a * dv_a).sum())
+                mass = float(pmf_a.sum())
+                y0 = 32.5
+                y_mid = max(y0 + 1.0, mu)
+                y_left = max(y0, y_mid - 8.0 * sd)
+                if y_left <= y0 + 1e-9:
+                    la, lb = np.log(y0), np.log(y_mid)
+                    u = 0.5 * (la + lb) + 0.5 * (lb - la) * gl_x
+                    yA = np.exp(u)
+                    wA = 0.5 * (lb - la) * gl_w * yA * np.exp(np.clip(special.gammaln(yA + r) - lg_r - special.gammaln(yA + 1.0) + r * log_p + yA * log_q, -700.0, 0.0))
+                    dvA = np.maximum(0.0, 2.0 * (yA * np.log(yA / mu) - (yA + r) * np.log((yA + r) / (mu + r))))
+                else:
+                    la, lb = np.log(y0), np.log(y_left)
+                    u = 0.5 * (la + lb) + 0.5 * (lb - la) * gl_x
+                    yA1 = np.exp(u)
+                    wA1 = 0.5 * (lb - la) * gl_w * yA1 * np.exp(np.clip(special.gammaln(yA1 + r) - lg_r - special.gammaln(yA1 + 1.0) + r * log_p + yA1 * log_q, -700.0, 0.0))
+                    dvA1 = np.maximum(0.0, 2.0 * (yA1 * np.log(yA1 / mu) - (yA1 + r) * np.log((yA1 + r) / (mu + r))))
+                    e1 += float((wA1 * dvA1).sum()); e2 += float((wA1 * dvA1 * dvA1).sum()); mass += float(wA1.sum())
+                    yA = 0.5 * (y_left + y_mid) + 0.5 * (y_mid - y_left) * gl_x
+                    wA = 0.5 * (y_mid - y_left) * gl_w * np.exp(np.clip(special.gammaln(yA + r) - lg_r - special.gammaln(yA + 1.0) + r * log_p + yA * log_q, -700.0, 0.0))
+                    dvA = np.maximum(0.0, 2.0 * (yA * np.log(yA / mu) - (yA + r) * np.log((yA + r) / (mu + r))))
+                tB = 0.5 + 0.5 * gl_x
+                omt = 1.0 - tB
+                yB = y_mid + sd * (tB / omt)
+                wB = 0.5 * gl_w * sd / (omt * omt) * np.exp(np.clip(special.gammaln(yB + r) - lg_r - special.gammaln(yB + 1.0) + r * log_p + yB * log_q, -700.0, 0.0))
+                dvB = np.maximum(0.0, 2.0 * (yB * np.log(yB / mu) - (yB + r) * np.log((yB + r) / (mu + r))))
+                e1 += float((wA * dvA).sum() + (wB * dvB).sum())
+                e2 += float((wA * dvA * dvA).sum() + (wB * dvB * dvB).sum())
+                mass += float(wA.sum() + wB.sum())
+                e1 /= max(mass, 1e-30)
+                e2 /= max(mass, 1e-30)
+            logE[i, j] = np.log(max(e1, 1e-12))
+            logV[i, j] = np.log(max(e2 - e1 * e1, 1e-12))
+    _NP_NB_TABLE = (lm_grid, lp_grid, logE, logV)
+    return _NP_NB_TABLE
+
+
+def _catmull_rom_np(p0, p1, p2, p3, t):
+    t2 = t * t
+    t3 = t2 * t
+    return 0.5 * ((2.0 * p1) + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
 
 
 def expected_deviance_moments(mu, k, phi, backend: str = "auto"):
@@ -527,88 +740,69 @@ def expected_deviance_moments(mu, k, phi, backend: str = "auto"):
     D, G = mu.shape
     if b == "cpp" or (b == "cuda" and _load_cpp_lib() is not None):
         lib = _load_cpp_lib()
-        c_dbl_p = ctypes.POINTER(ctypes.c_double)
+        c_dp = ctypes.POINTER(ctypes.c_double)
         muc = np.ascontiguousarray(mu, dtype=np.float64)
         kc = np.ascontiguousarray(k, dtype=np.float64)
         phic = np.ascontiguousarray(phi, dtype=np.float64)
         e_o = np.empty((D, G), dtype=np.float64)
         v_o = np.empty((D, G), dtype=np.float64)
         lib.expected_deviance_moments_c(
-            D, G, muc.ctypes.data_as(c_dbl_p), kc.ctypes.data_as(c_dbl_p), phic.ctypes.data_as(c_dbl_p),
-            e_o.ctypes.data_as(c_dbl_p), v_o.ctypes.data_as(c_dbl_p),
+            D, G, muc.ctypes.data_as(c_dp), kc.ctypes.data_as(c_dp), phic.ctypes.data_as(c_dp),
+            e_o.ctypes.data_as(c_dp), v_o.ctypes.data_as(c_dp),
         )
         return e_o, v_o
 
-    # NumPy fallback for expected NB deviance moments.
-    mu_e = np.maximum(mu / np.maximum(k[:, None], 1e-12), 1e-12)
-    phi_e = np.maximum(phi * np.maximum(k[:, None], 1e-12), 1e-8)
-    r_all = 1.0 / np.maximum(phi_e, 1e-6)
-    e_d = np.empty_like(mu_e)
-    v_d = np.empty_like(mu_e)
-
-    big = mu_e >= 25.0
-    if np.any(big):
-        rb = r_all[big]
-        mb = mu_e[big]
-        e_gam = np.where(rb > 1e4, 1.0 + 1.0 / (3.0 * rb), 2.0 * rb * (np.log(rb) - special.digamma(rb)))
-        v_gam = np.where(rb > 1e4, 2.0 + 2.0 / rb, 4.0 * (rb ** 2) * (special.polygamma(1, rb) - 1.0 / rb))
-        e_d[big] = np.clip(e_gam + 1.0 / (6.0 * mb), 0.05, 5.0)
-        v_d[big] = np.clip(v_gam + 2.0 / (3.0 * mb), 0.05, 25.0)
-
-    small = ~big
-    if np.any(small):
-        ms = mu_e[small]
-        ps = phi_e[small]
-        rs = r_all[small]
-        sd = np.sqrt(ms + ps * ms * ms)
-        K_hi = int(np.clip(np.ceil(np.max(ms + 10.0 * sd)) + 8, 30, 600))
-        ks = np.arange(K_hi, dtype=np.float64)[None, :]
-        r_col = rs[:, None]
-        m_col = ms[:, None]
-        p_nb = r_col / (r_col + m_col)
-        log_pmf = (
-            special.gammaln(ks + r_col) - special.gammaln(r_col) - special.gammaln(ks + 1.0)
-            + r_col * np.log(np.maximum(p_nb, 1e-300))
-            + ks * np.log(np.maximum(1.0 - p_nb, 1e-300))
-        )
-        pmf = np.exp(np.clip(log_pmf, -700.0, 0.0))
-        t1 = np.where(ks > 0, ks * np.log(np.maximum(ks, 1e-300) / m_col), 0.0)
-        t2 = (ks + r_col) * np.log((ks + r_col) / (m_col + r_col))
-        dev_k = np.maximum(0.0, 2.0 * (t1 - t2))
-        mass = np.sum(pmf, axis=1)
-        e_s = np.sum(pmf * dev_k, axis=1)
-        e2_s = np.sum(pmf * (dev_k ** 2), axis=1)
-        renorm = (mass > 0.5) & (mass < 0.9999)
-        e_s = np.where(renorm, e_s / np.maximum(mass, 1e-12), e_s)
-        e2_s = np.where(renorm, e2_s / np.maximum(mass, 1e-12), e2_s)
-        e_d[small] = np.clip(e_s, 0.05, 5.0)
-        v_d[small] = np.clip(np.maximum(e2_s - e_s ** 2, 1e-6), 0.05, 25.0)
+    # Chunked exact 121 x 81 Catmull-Rom table lookup in NumPy (<5 MB RAM even at D=500, G=30,000; exact C++ parity!)
+    lm_g, lp_g, logE, logV = _build_np_nb_table()
+    nm, np_ = len(lm_g), len(lp_g)
+    inv_dm = (nm - 1) / (lm_g[-1] - lm_g[0])
+    inv_dp = (np_ - 1) / (lp_g[-1] - lp_g[0])
+    e_d = np.empty((D, G), dtype=np.float64)
+    v_d = np.empty((D, G), dtype=np.float64)
+    k_col = np.maximum(k[:, None], 1e-12)
+    blk = 2048
+    for s in range(0, G, blk):
+        e = min(G, s + blk)
+        mu_e = np.maximum(mu[:, s:e] / k_col, 1e-12)
+        phi_e = np.maximum(phi[:, s:e] * k_col, 1e-10)
+        fm = np.clip((np.log10(mu_e) - lm_g[0]) * inv_dm, 0.0, nm - 1.000001)
+        fp = np.clip((np.log10(phi_e) - lp_g[0]) * inv_dp, 0.0, np_ - 1.000001)
+        im = fm.astype(np.int64); ip = fp.astype(np.int64)
+        tm = fm - im; tp = fp - ip
+        i0 = np.maximum(im - 1, 0); i1 = im; i2 = im + 1; i3 = np.minimum(im + 2, nm - 1)
+        j0 = np.maximum(ip - 1, 0); j1 = ip; j2 = ip + 1; j3 = np.minimum(ip + 2, np_ - 1)
+        er = [_catmull_rom_np(logE[ii, j0], logE[ii, j1], logE[ii, j2], logE[ii, j3], tp) for ii in (i0, i1, i2, i3)]
+        vr = [_catmull_rom_np(logV[ii, j0], logV[ii, j1], logV[ii, j2], logV[ii, j3], tp) for ii in (i0, i1, i2, i3)]
+        e_d[:, s:e] = np.exp(_catmull_rom_np(er[0], er[1], er[2], er[3], tm))
+        v_d[:, s:e] = np.exp(_catmull_rom_np(vr[0], vr[1], vr[2], vr[3], tm))
     return e_d, v_d
 
 
-def pairwise_shifts(C, L, k, phi, pairs: np.ndarray, backend: str = "auto"):
+def pairwise_shifts(C, L, k, phi, pairs: np.ndarray, offset_dg: np.ndarray | None = None, backend: str = "auto"):
     b = resolve_backend(backend)
     D, G = C.shape
     P = len(pairs)
     if b == "cpp" or (b == "cuda" and _load_cpp_lib() is not None):
         lib = _load_cpp_lib()
-        c_dbl_p = ctypes.POINTER(ctypes.c_double)
-        c_i32_p = ctypes.POINTER(ctypes.c_int32)
+        c_dp = ctypes.POINTER(ctypes.c_double)
+        c_i32p = ctypes.POINTER(ctypes.c_int32)
         Cc = np.ascontiguousarray(C, dtype=np.float64)
         Lc = np.ascontiguousarray(L, dtype=np.float64)
         kc = np.ascontiguousarray(k, dtype=np.float64)
         phic = np.ascontiguousarray(phi, dtype=np.float64)
+        off_c = np.ascontiguousarray(offset_dg, dtype=np.float64) if offset_dg is not None else None
         pc = np.ascontiguousarray(pairs, dtype=np.int32)
         d_o = np.empty(P, dtype=np.float64)
         i_o = np.empty(P, dtype=np.float64)
         lib.pairwise_shifts_c(
-            D, G, P, Cc.ctypes.data_as(c_dbl_p), Lc.ctypes.data_as(c_dbl_p),
-            kc.ctypes.data_as(c_dbl_p), phic.ctypes.data_as(c_dbl_p), pc.ctypes.data_as(c_i32_p),
-            d_o.ctypes.data_as(c_dbl_p), i_o.ctypes.data_as(c_dbl_p),
+            D, G, P, Cc.ctypes.data_as(c_dp), Lc.ctypes.data_as(c_dp),
+            kc.ctypes.data_as(c_dp), phic.ctypes.data_as(c_dp),
+            off_c.ctypes.data_as(c_dp) if off_c is not None else None,
+            pc.ctypes.data_as(c_i32p),
+            d_o.ctypes.data_as(c_dp), i_o.ctypes.data_as(c_dp),
         )
         return d_o, i_o
 
-    # Exact NumPy fallback matching C++20 unbounded signed NB deviance EM+Newton
     slab_vars = np.array([1.0, 4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0, 16384.0], dtype=np.float64)
     d_o = np.zeros(P, dtype=np.float64)
     i_o = np.zeros(P, dtype=np.float64)
@@ -620,15 +814,16 @@ def pairwise_shifts(C, L, k, phi, pairs: np.ndarray, backend: str = "auto"):
         y1, y2 = C[d1], C[d2]
         S = y1 + y2
         act = S > 0
-        if np.sum(act) < 5:
+        if int(np.sum(act)) < 5:
             continue
         y1a, y2a, Sa = y1[act], y2[act], S[act]
         ph1 = np.maximum(phi[d1, act], 1e-6)
         ph2 = np.maximum(phi[d2, act], 1e-6)
+        odiff = (offset_dg[d1, act] - offset_dg[d2, act]) if offset_dg is not None else None
         both = (y1a > 0) & (y2a > 0)
         delta = 0.0
-        if np.sum(both) >= 10:
-            x = np.sort(np.log((y1a[both] / L1) / (y2a[both] / L2)))
+        if int(np.sum(both)) >= 10:
+            x = np.sort(np.log((y1a[both] / L1) / (y2a[both] / L2)) - (odiff[both] if odiff is not None else 0.0))
             n = len(x)
             while n > 3:
                 h = (n + 1) // 2
@@ -640,13 +835,10 @@ def pairwise_shifts(C, L, k, phi, pairs: np.ndarray, backend: str = "auto"):
                     0.5 * float(x[1] + x[2]) if (x[2] - x[1]) < (x[1] - x[0]) else float(x[1])
                 )
             ))
-        pi0 = 0.65
-        pi_pos = np.full(8, 0.35 / 16.0)
-        pi_neg = np.full(8, 0.35 / 16.0)
         log_Lr = np.log(L1 / L2)
-        curv = 1.0
-        for _ in range(40):
-            p_v = float(special.expit(np.clip(log_Lr + delta, -20.0, 20.0)))
+        def _step(st):
+            dl, p0, pp, pn, _ = st
+            p_v = special.expit(np.clip(log_Lr + (odiff if odiff is not None else 0.0) + dl, -20.0, 20.0))
             q_v = 1.0 - p_v
             mu1 = np.maximum(p_v * Sa, 1e-12)
             mu2 = np.maximum(q_v * Sa, 1e-12)
@@ -658,77 +850,186 @@ def pairwise_shifts(C, L, k, phi, pairs: np.ndarray, backend: str = "auto"):
             sdt = np.sqrt(vt)
             sphi = np.sqrt(slab_vars[None, :] / vt)
             base = 2.0 * np.exp(-0.5 * np.minimum((z[:, None] ** 2) / vt, 700.0)) / (np.sqrt(2.0 * np.pi) * sdt)
-            num0 = pi0 * f0
-            npv = base * special.ndtr(z[:, None] * sphi) * pi_pos[None, :]
-            nnv = base * special.ndtr(-z[:, None] * sphi) * pi_neg[None, :]
+            num0 = p0 * f0
+            npv = base * special.ndtr(z[:, None] * sphi) * pp[None, :]
+            nnv = base * special.ndtr(-z[:, None] * sphi) * pn[None, :]
             denom = np.maximum(num0 + npv.sum(axis=1) + nnv.sum(axis=1), 1e-300)
             r0 = num0 / denom
-            pi0 = float(np.clip(r0.mean(), 0.05, 0.999))
-            pi_pos = np.maximum((npv / denom[:, None]).mean(axis=0), 1e-5)
-            pi_neg = np.maximum((nnv / denom[:, None]).mean(axis=0), 1e-5)
-            tot_p = pi0 + pi_pos.sum() + pi_neg.sum()
-            pi0 /= tot_p; pi_pos /= tot_p; pi_neg /= tot_p
+            p0_n = float(np.clip(r0.mean(), 0.05, 0.999))
+            pp_n = np.maximum((npv / denom[:, None]).mean(axis=0), 1e-5)
+            pn_n = np.maximum((nnv / denom[:, None]).mean(axis=0), 1e-5)
+            tot_p = p0_n + pp_n.sum() + pn_n.sum()
+            p0_n /= tot_p; pp_n /= tot_p; pn_n /= tot_p
             w1 = mu1 / np.maximum(k[d1] + ph1 * mu1, 1e-12)
             w2 = mu2 / np.maximum(k[d2] + ph2 * mu2, 1e-12)
             w_pair = (w1 * w2) / np.maximum(w1 + w2, 1e-15)
             sc_delta = w_pair * (y1a / mu1 - y2a / mu2)
-            curv = float(np.sum(r0 * w_pair))
-            grad = float(np.sum(r0 * sc_delta))
-            if curv <= 1e-12:
+            cv = float(np.sum(r0 * w_pair))
+            gr = float(np.sum(r0 * sc_delta))
+            stp = float(np.clip(gr / cv, -1.0, 1.0)) if cv > 1e-12 else 0.0
+            return (dl + stp, p0_n, pp_n, pn_n, max(cv, 0.0))
+
+        s0 = (delta, 0.65, np.full(8, 0.35 / 16.0), np.full(8, 0.35 / 16.0), 1.0)
+        for _ in range(20):
+            s1 = _step(s0)
+            if abs(s1[0] - s0[0]) < 1e-10 and abs(s1[1] - s0[1]) < 1e-8:
+                s0 = s1
                 break
-            step = float(np.clip(grad / curv, -1.0, 1.0))
-            delta += step
-            if abs(step) < 1e-10:
+            s2 = _step(s1)
+            if abs(s2[0] - s1[0]) < 1e-10 and abs(s2[1] - s1[1]) < 1e-8:
+                s0 = s2
                 break
-        d_o[pi_idx] = delta
-        i_o[pi_idx] = max(curv, 0.0)
+            rd = s1[0] - s0[0]; vd = (s2[0] - s1[0]) - rd
+            rp0 = s1[1] - s0[1]; vp0 = (s2[1] - s1[1]) - rp0
+            rpp = s1[2] - s0[2]; vpp = (s2[2] - s1[2]) - rpp
+            rpn = s1[3] - s0[3]; vpn = (s2[3] - s1[3]) - rpn
+            rn2 = rd * rd + rp0 * rp0 + float(np.sum(rpp * rpp + rpn * rpn))
+            vn2 = vd * vd + vp0 * vp0 + float(np.sum(vpp * vpp + vpn * vpn))
+            if vn2 > 1e-24 and rn2 > 1e-24:
+                al = -float(np.clip(np.sqrt(rn2 / vn2), 1.0, 10.0))
+                da = s0[0] - 2.0 * al * rd + al * al * vd
+                if abs(da - s2[0]) > 1.0:
+                    s0 = s2; continue
+                p0a = float(np.clip(s0[1] - 2.0 * al * rp0 + al * al * vp0, 0.05, 0.999))
+                ppa = np.maximum(s0[2] - 2.0 * al * rpp + al * al * vpp, 1e-5)
+                pna = np.maximum(s0[3] - 2.0 * al * rpn + al * al * vpn, 1e-5)
+                tot = p0a + ppa.sum() + pna.sum()
+                s_acc = (da, p0a / tot, ppa / tot, pna / tot, s2[4])
+                s_nxt = _step(s_acc)
+                if np.isfinite(s_nxt[0]) and abs(s_nxt[0] - s_acc[0]) <= abs(s2[0] - s1[0]) + 1e-12:
+                    s0 = s_nxt
+                else:
+                    s0 = s2
+            else:
+                s0 = s2
+        d_o[pi_idx] = s0[0]
+        i_o[pi_idx] = s0[4]
     return d_o, i_o
 
 
-def accumulate_csr_strata(Y_csr, donor_idx: np.ndarray, stratum_idx: np.ndarray, ell: np.ndarray, K: int, D: int, backend: str = "auto"):
+def _dtype_code_data(arr: np.ndarray):
+    dt = arr.dtype
+    if dt == np.float64:
+        return 0, np.ascontiguousarray(arr)
+    if dt == np.float32:
+        return 1, np.ascontiguousarray(arr)
+    if dt == np.int32:
+        return 2, np.ascontiguousarray(arr)
+    if dt == np.int64:
+        return 3, np.ascontiguousarray(arr)
+    return 0, np.ascontiguousarray(arr, dtype=np.float64)
+
+
+def _dtype_code_idx(arr: np.ndarray):
+    dt = arr.dtype
+    if dt == np.int32:
+        return 0, np.ascontiguousarray(arr)
+    if dt == np.int64:
+        return 1, np.ascontiguousarray(arr)
+    return 1, np.ascontiguousarray(arr, dtype=np.int64)
+
+
+def accumulate_csr_chunk(
+    Y_csr, donor_chunk: np.ndarray, stratum_chunk: np.ndarray,
+    K: int, D: int, G: int,
+    C_out: np.ndarray, L_out: np.ndarray, S2_out: np.ndarray, T3_out: np.ndarray, cnt_out: np.ndarray,
+    backend: str = "auto",
+):
+    """Zero-copy chunked CSR Pass-1 accumulator (updates C, L, S2, T3, cnt in place; returns ell_chunk & forensic stats)."""
     b = resolve_backend(backend)
-    N, G = Y_csr.shape
+    n_c = Y_csr.shape[0]
+    ell_c = np.empty(n_c, dtype=np.float64)
     if b == "cpp" or (b == "cuda" and _load_cpp_lib() is not None):
         lib = _load_cpp_lib()
-        c_dbl_p = ctypes.POINTER(ctypes.c_double)
-        c_i32_p = ctypes.POINTER(ctypes.c_int32)
-        c_i64_p = ctypes.POINTER(ctypes.c_int64)
-        data = np.ascontiguousarray(Y_csr.data, dtype=np.float64)
-        indices = np.ascontiguousarray(Y_csr.indices, dtype=np.int32)
-        indptr = np.ascontiguousarray(Y_csr.indptr, dtype=np.int64)
-        d_arr = np.ascontiguousarray(donor_idx, dtype=np.int32)
-        s_arr = np.ascontiguousarray(stratum_idx, dtype=np.int32)
-        e_arr = np.ascontiguousarray(ell, dtype=np.float64)
-
-        C_o = np.empty((K, D, G), dtype=np.float64)
-        Q_o = np.empty((K, D, G), dtype=np.float64)
-        CYe_o = np.empty((K, D, G), dtype=np.float64)
-        L_o = np.empty((K, D), dtype=np.float64)
-        S2_o = np.empty((K, D), dtype=np.float64)
-        T3_o = np.empty((K, D), dtype=np.float64)
-        cnt_o = np.empty((K, D), dtype=np.int64)
-
-        lib.accumulate_csr_strata_c(
-            N, K, D, G,
-            data.ctypes.data_as(c_dbl_p), indices.ctypes.data_as(c_i32_p), indptr.ctypes.data_as(c_i64_p),
-            d_arr.ctypes.data_as(c_i32_p), s_arr.ctypes.data_as(c_i32_p), e_arr.ctypes.data_as(c_dbl_p),
-            C_o.ctypes.data_as(c_dbl_p), Q_o.ctypes.data_as(c_dbl_p), CYe_o.ctypes.data_as(c_dbl_p),
-            L_o.ctypes.data_as(c_dbl_p), S2_o.ctypes.data_as(c_dbl_p), T3_o.ctypes.data_as(c_dbl_p),
-            cnt_o.ctypes.data_as(c_i64_p),
+        c_dp = ctypes.POINTER(ctypes.c_double)
+        c_i32p = ctypes.POINTER(ctypes.c_int32)
+        c_i64p = ctypes.POINTER(ctypes.c_int64)
+        td, data_c = _dtype_code_data(Y_csr.data)
+        ti, idx_c = _dtype_code_idx(Y_csr.indices)
+        ptr_c = np.ascontiguousarray(Y_csr.indptr, dtype=np.int64)
+        d_c = np.ascontiguousarray(donor_chunk, dtype=np.int32)
+        s_c = np.ascontiguousarray(stratum_chunk, dtype=np.int32)
+        bad_nf = ctypes.c_int64(0)
+        bad_neg = ctypes.c_int64(0)
+        n_ni = ctypes.c_int64(0)
+        n_chk = ctypes.c_int64(0)
+        lib.accumulate_csr_chunk_c(
+            n_c, K, D, G, td, ti,
+            ctypes.c_void_p(data_c.ctypes.data), ctypes.c_void_p(idx_c.ctypes.data),
+            ptr_c.ctypes.data_as(c_i64p), d_c.ctypes.data_as(c_i32p), s_c.ctypes.data_as(c_i32p),
+            C_out.ctypes.data_as(c_dp), L_out.ctypes.data_as(c_dp),
+            S2_out.ctypes.data_as(c_dp), T3_out.ctypes.data_as(c_dp),
+            cnt_out.ctypes.data_as(c_i64p), ell_c.ctypes.data_as(c_dp),
+            ctypes.byref(bad_nf), ctypes.byref(bad_neg), ctypes.byref(n_ni), ctypes.byref(n_chk),
         )
-        return {"C": C_o, "Q": Q_o, "CYe": CYe_o, "L": L_o, "S2": S2_o, "T3": T3_o, "count": cnt_o}
+        return ell_c, int(bad_nf.value), int(bad_neg.value), int(n_ni.value), int(n_chk.value)
 
     import scipy.sparse as sp
-    bucket = stratum_idx * D + donor_idx
+    vals = Y_csr.data
+    bad_nf = int(np.sum(~np.isfinite(vals)))
+    bad_neg = int(np.sum(vals < -1e-9)) if bad_nf == 0 else 0
+    sub = vals[::64]
+    tol = 1e-4 if vals.dtype.itemsize <= 4 else 1e-5
+    n_ni = int(np.sum(np.abs(sub - np.round(sub)) > tol * np.maximum(1.0, np.abs(sub))))
+    n_chk = len(sub)
+    if bad_nf > 0 or bad_neg > 0:
+        return ell_c, bad_nf, bad_neg, n_ni, n_chk
+    ell_c[:] = np.asarray(Y_csr.sum(axis=1)).ravel().astype(np.float64)
+    bucket = stratum_chunk.astype(np.int64) * D + donor_chunk.astype(np.int64)
     KD = K * D
-    M_ind = sp.csr_matrix((np.ones(N, dtype=np.float64), (bucket, np.arange(N))), shape=(KD, N))
-    C_o = (M_ind @ Y_csr).toarray().reshape(K, D, G)
-    Y_sq = Y_csr.copy(); Y_sq.data = Y_sq.data ** 2
-    Q_o = (M_ind @ Y_sq).toarray().reshape(K, D, G)
-    M_ell = sp.csr_matrix((ell, (bucket, np.arange(N))), shape=(KD, N))
-    CYe_o = (M_ell @ Y_csr).toarray().reshape(K, D, G)
-    L_o = np.bincount(bucket, weights=ell, minlength=KD).reshape(K, D)
-    S2_o = np.bincount(bucket, weights=ell ** 2, minlength=KD).reshape(K, D)
-    T3_o = np.bincount(bucket, weights=ell ** 3, minlength=KD).reshape(K, D)
-    cnt_o = np.bincount(bucket, minlength=KD).astype(np.int64).reshape(K, D)
-    return {"C": C_o, "Q": Q_o, "CYe": CYe_o, "L": L_o, "S2": S2_o, "T3": T3_o, "count": cnt_o}
+    M_ind = sp.csr_matrix((np.ones(n_c, dtype=np.float64), (bucket, np.arange(n_c))), shape=(KD, n_c))
+    C_out += (M_ind @ Y_csr).toarray().reshape(K, D, G)
+    L_out += np.bincount(bucket, weights=ell_c, minlength=KD).reshape(K, D)
+    S2_out += np.bincount(bucket, weights=ell_c ** 2, minlength=KD).reshape(K, D)
+    T3_out += np.bincount(bucket, weights=ell_c ** 3, minlength=KD).reshape(K, D)
+    cnt_out += np.bincount(bucket, minlength=KD).astype(np.int64).reshape(K, D)
+    return ell_c, bad_nf, bad_neg, n_ni, n_chk
+
+
+def accumulate_psi_chunk(
+    Y_csr, donor_chunk: np.ndarray, stratum_chunk: np.ndarray, ell_chunk: np.ndarray,
+    K: int, D: int, G: int,
+    C_in: np.ndarray, L_in: np.ndarray, S2_in: np.ndarray, cnt_in: np.ndarray,
+    num_psi_out: np.ndarray,
+    backend: str = "auto",
+):
+    """Zero-copy Pass-2 streaming psi_cell accumulator (directly into (K, G) — never allocates (K, D, G) Q or CYe!)."""
+    b = resolve_backend(backend)
+    n_c = Y_csr.shape[0]
+    if b == "cpp" or (b == "cuda" and _load_cpp_lib() is not None):
+        lib = _load_cpp_lib()
+        c_dp = ctypes.POINTER(ctypes.c_double)
+        c_i32p = ctypes.POINTER(ctypes.c_int32)
+        c_i64p = ctypes.POINTER(ctypes.c_int64)
+        td, data_c = _dtype_code_data(Y_csr.data)
+        ti, idx_c = _dtype_code_idx(Y_csr.indices)
+        ptr_c = np.ascontiguousarray(Y_csr.indptr, dtype=np.int64)
+        d_c = np.ascontiguousarray(donor_chunk, dtype=np.int32)
+        s_c = np.ascontiguousarray(stratum_chunk, dtype=np.int32)
+        e_c = np.ascontiguousarray(ell_chunk, dtype=np.float64)
+        lib.accumulate_psi_chunk_c(
+            n_c, K, D, G, td, ti,
+            ctypes.c_void_p(data_c.ctypes.data), ctypes.c_void_p(idx_c.ctypes.data),
+            ptr_c.ctypes.data_as(c_i64p), d_c.ctypes.data_as(c_i32p), s_c.ctypes.data_as(c_i32p),
+            e_c.ctypes.data_as(c_dp),
+            C_in.ctypes.data_as(c_dp), L_in.ctypes.data_as(c_dp), S2_in.ctypes.data_as(c_dp),
+            cnt_in.ctypes.data_as(c_i64p), num_psi_out.ctypes.data_as(c_dp),
+        )
+        return
+
+    import scipy.sparse as sp
+    bucket = stratum_chunk.astype(np.int64) * D + donor_chunk.astype(np.int64)
+    KD = K * D
+    M_ind = sp.csr_matrix((np.ones(n_c, dtype=np.float64), (bucket, np.arange(n_c))), shape=(KD, n_c))
+    Y_sq = Y_csr.copy(); Y_sq.data = Y_sq.data.astype(np.float64) ** 2
+    Q_c = (M_ind @ Y_sq).toarray().reshape(K, D, G)
+    M_ell = sp.csr_matrix((ell_chunk, (bucket, np.arange(n_c))), shape=(KD, n_c))
+    CYe_c = (M_ell @ Y_csr).toarray().reshape(K, D, G)
+    for k in range(K):
+        for d in range(D):
+            Ld = L_in[k, d]
+            rd = S2_in[k, d] / max(Ld * Ld, 1e-30) if Ld > 0 else 1.0
+            if Ld <= 0 or rd >= 0.999 or cnt_in[k, d] < 2:
+                continue
+            lam = C_in[k, d] / Ld
+            num_psi_out[k] += Q_c[k, d] - 2.0 * lam * CYe_c[k, d]

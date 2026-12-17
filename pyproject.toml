@@ -1,23 +1,25 @@
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "isocline"
-version = "0.1.1"
+version = "0.2.0"
 description = "Zero-tuning donor-aware continuous single-cell and bulk differential expression"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-authors = [
-    {name = "Alexander Tarashansky", email = "atarashansky@openevidence.com"}
-]
 requires-python = ">=3.10"
+authors = [
+    { name = "Alexander Tarashansky", email = "alex.tarashansky@openevidence.com" },
+]
 keywords = [
-    "single-cell",
     "differential-expression",
-    "rna-seq",
+    "single-cell",
+    "bulk-rna-seq",
     "pseudobulk",
+    "mixed-effects",
+    "quasi-likelihood",
     "empirical-bayes",
     "bioinformatics",
 ]
@@ -35,22 +37,37 @@ dependencies = [
     "numpy>=1.24",
     "scipy>=1.11",
     "pandas>=2.0",
-    "patsy>=0.5",
+    "patsy>=0.5.6",
     "statsmodels>=0.14",
-    "anndata>=0.10",
 ]
 
 [project.optional-dependencies]
 gpu = ["torch>=2.1"]
-dev = ["pytest>=7.4"]
+dev = ["pytest>=8.0", "anndata>=0.10", "h5py>=3.9"]
 
 [project.urls]
 Homepage = "https://github.com/openevidence/isocline"
 Repository = "https://github.com/openevidence/isocline"
 Issues = "https://github.com/openevidence/isocline/issues"
 
+[tool.setuptools]
+package-dir = {"" = "src"}
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
 isocline = ["_core_cpp.cpp"]
+
+[tool.cibuildwheel]
+build = "cp310-* cp311-* cp312-* cp313-*"
+skip = "*-musllinux_* *-win32 pp*"
+test-requires = ["pytest", "anndata"]
+test-command = "pytest {project}/tests/test_isocline.py"
+
+[tool.cibuildwheel.linux]
+manylinux-x86_64-image = "manylinux_2_28"
+before-all = "yum install -y libgomp || true"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
